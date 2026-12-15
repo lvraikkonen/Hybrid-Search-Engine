@@ -1,0 +1,14 @@
+services:
+  opensearch:
+    environment:
+      - plugins.security.ssl.http.enabled=true
+      - plugins.security.ssl.http.pemcert_filepath=certs/node.pem
+      - plugins.security.ssl.http.pemkey_filepath=certs/node-key.pem
+      - plugins.security.ssl.http.pemtrustedcas_filepath=certs/root-ca.pem
+      - plugins.security.ssl.transport.pemcert_filepath=certs/node.pem
+      - plugins.security.ssl.transport.pemkey_filepath=certs/node-key.pem
+      - plugins.security.ssl.transport.pemtrustedcas_filepath=certs/root-ca.pem
+      - plugins.security.authcz.admin_dn=["CN=admin,O=Playbook"]
+      - plugins.security.nodes_dn=["CN=os-node-1,O=Playbook"]
+    volumes:
+      - ${OPENSEARCH_CA_DIR:-/mnt/playbook-data/certs}:/usr/share/opensearch/config/certs:ro

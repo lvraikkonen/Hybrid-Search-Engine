@@ -1,82 +1,114 @@
-name: playbook-mvp
+name: playbook-search
 
 services:
-  certs:
-    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.4@sha256:82ac14f43fe701992e601f4cc81e1c0d7dbc5a2576d8cd736006452925df4026
-    user: "0"
-    volumes:
-      - es_certs:/certs
-    secrets:
-      - elastic_password
-    entrypoint: ["bash", "-euc"]
-    command:
-      - |
-        if [ ! -f /certs/ca/ca.crt ]; then
-          bin/elasticsearch-certutil ca --silent --pem --days 3650 --out /certs/ca.zip
-          unzip -q /certs/ca.zip -d /certs
-        fi
-        if [ ! -f /certs/es/es.crt ]; then
-          bin/elasticsearch-certutil cert --silent --pem --days 365 --name es \
-            --dns es,localhost --ip 127.0.0.1 \
-            --ca-cert /certs/ca/ca.crt --ca-key /certs/ca/ca.key --out /certs/es.zip
-          unzip -q /certs/es.zip -d /certs
-        fi
-        if [ ! -f /certs/elastic_password ]; then
-          cp /run/secrets/elastic_password /certs/elastic_password
-        fi
-        [[ "$$(</run/secrets/elastic_password)" == "$$(</certs/elastic_password)" ]] || {
-          echo 'Local bootstrap password differs from the persisted secret; explicit recovery required.' >&2
-          exit 1
-        }
-        chown -R root:root /certs
-        find /certs -type d -exec chmod 750 {} \;
-        find /certs -type f -exec chmod 640 {} \;
-        chmod 600 /certs/ca/ca.key /certs/ca.zip /certs/es.zip
-    restart: "no"
-
-  es:
-    build: ./infra/elasticsearch
-    image: playbook-es:9.5.4-smartcn
-    depends_on:
-      certs:
-        condition: service_completed_successfully
+  opensearch:
+    build:
+      context: ./infra/opensearch
+    image: playbook-opensearch:3.10.1-zh
+    container_name: playbook-opensearch
     environment:
-      node.name: es
-      cluster.name: playbook-mvp
-      discovery.type: single-node
-      ELASTIC_PASSWORD_FILE: /usr/share/elasticsearch/config/certs/elastic_password
-      ES_JAVA_OPTS: -Xms1g -Xmx1g
-      xpack.security.enabled: "true"
-      xpack.security.autoconfiguration.enabled: "false"
-      xpack.security.http.ssl.enabled: "true"
-      xpack.security.http.ssl.key: certs/es/es.key
-      xpack.security.http.ssl.certificate: certs/es/es.crt
-      xpack.security.http.ssl.certificate_authorities: certs/ca/ca.crt
-      xpack.security.transport.ssl.enabled: "true"
-      xpack.security.transport.ssl.verification_mode: full
-      xpack.security.transport.ssl.key: certs/es/es.key
-      xpack.security.transport.ssl.certificate: certs/es/es.crt
-      xpack.security.transport.ssl.certificate_authorities: certs/ca/ca.crt
-      xpack.license.self_generated.type: basic
-      xpack.ml.enabled: "false"
-    ports:
-      - "127.0.0.1:19200:9200"
+      - cluster.name=playbook-search-cluster
+      - node.name=os-node-1
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - OPENSEARCH_JAVA_OPTS=${OPENSEARCH_JAVA_OPTS:--Xms2g -Xmx2g}
+      - DISABLE_INSTALL_DEMO_CONFIG=true
+      - DISABLE_SECURITY_PLUGIN=${OPENSEARCH_DISABLE_SECURITY:-false}
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_ADMIN_PASSWORD:-}
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile:  { soft: 65536, hard: 65536 }
+    mem_limit: ${OPENSEARCH_MEM_LIMIT:-4g}
     volumes:
-      - es_data:/usr/share/elasticsearch/data
-      - es_certs:/usr/share/elasticsearch/config/certs:ro
-    mem_limit: 2g
+      - ${OPENSEARCH_DATA_DIR:-os_dev_data}:/usr/share/opensearch/data
+    ports:
+      - "127.0.0.1:${OPENSEARCH_HOST_PORT:-9200}:9200"
+    networks:
+      - search_internal
     healthcheck:
-      test: ["CMD-SHELL", "test \"$$(curl --silent --show-error --cacert config/certs/ca/ca.crt -o /dev/null -w '%{http_code}' https://localhost:9200)\" = 401"]
+      test: ["CMD-SHELL", "curl -s -f http://localhost:9200 >/dev/null || test \"$$(curl -s -k -o /dev/null -w '%{http_code}' https://localhost:9200)\" = 401"]
       interval: 10s
       timeout: 5s
-      retries: 30
-      start_period: 30s
+      retries: 20
+      start_period: 20s
     restart: unless-stopped
 
-secrets:
-  elastic_password:
-    file: ./.local/elastic_password
+  search-api:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: ./infra/api/Dockerfile
+    container_name: playbook-search-api
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    environment:
+      - APP_ENV=${APP_ENV:-production}
+      - API_BIND_HOST=0.0.0.0
+      - API_PORT=8080
+      - SEARCH_API_KEY=${SEARCH_API_KEY:-}
+      - OPENSEARCH_URL=${OPENSEARCH_URL:-http://opensearch:9200}
+      - OPENSEARCH_CA_CERT=${OPENSEARCH_CA_CERT:-}
+      - OPENSEARCH_VERIFY_TLS=${OPENSEARCH_VERIFY_TLS:-true}
+      - OPENSEARCH_USER=${OPENSEARCH_READER_USER:-}
+      - OPENSEARCH_PASSWORD=${OPENSEARCH_READER_PASSWORD:-}
+      - OPENSEARCH_READ_ALIAS=playbook-docs-read
+      - PORTAL_DOC_BASE_URL=${PORTAL_DOC_BASE_URL:-}
+      - DOC_MIRROR_DIR=/data/doc-mirror
+      - SYNC_STATE_PATH=/data/doc-mirror/.sync_state.json
+    volumes:
+      - ${DOC_MIRROR_DIR:-./.local/doc-mirror}:/data/doc-mirror:ro
+      - ${OPENSEARCH_CA_DIR:-./infra/opensearch/certs}:/run/secrets/os-certs:ro
+    ports:
+      - "${API_BIND_HOST:-0.0.0.0}:${API_HOST_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - search_internal
+    restart: unless-stopped
+
+  sync-worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: ./infra/api/Dockerfile
+    container_name: playbook-sync-worker
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    command: ["python", "-m", "playbook_search.sync_daemon"]
+    environment:
+      - SYNC_CRON_SCHEDULE=${SYNC_CRON_SCHEDULE:-0 2 * * *}
+      - SYNC_TIMEZONE=${SYNC_TIMEZONE:-Asia/Shanghai}
+      - SYNC_SOURCE_MODE=${SYNC_SOURCE_MODE:-mssql}
+      - MSSQL_CONN_STR=${MSSQL_CONN_STR:-}
+      - LOCAL_SQL_DUMP_PATH=/app/data/playbook-sampledata.sql
+      - DOC_MIRROR_DIR=/data/doc-mirror
+      - SYNC_LOCK_PATH=/data/doc-mirror/.sync.lock
+      - OPENSEARCH_URL=${OPENSEARCH_URL:-http://opensearch:9200}
+      - OPENSEARCH_CA_CERT=${OPENSEARCH_CA_CERT:-}
+      - OPENSEARCH_VERIFY_TLS=${OPENSEARCH_VERIFY_TLS:-true}
+      - OPENSEARCH_USER=${OPENSEARCH_WRITER_USER:-}
+      - OPENSEARCH_PASSWORD=${OPENSEARCH_WRITER_PASSWORD:-}
+      - OPENSEARCH_WRITE_ALIAS=playbook-docs-write
+      - GIT_AUTHOR_NAME=playbook-sync
+      - GIT_AUTHOR_EMAIL=playbook-sync@localhost
+      - GIT_COMMITTER_NAME=playbook-sync
+      - GIT_COMMITTER_EMAIL=playbook-sync@localhost
+    volumes:
+      - ${DOC_MIRROR_DIR:-./.local/doc-mirror}:/data/doc-mirror
+      - ${OPENSEARCH_CA_DIR:-./infra/opensearch/certs}:/run/secrets/os-certs:ro
+    networks:
+      - search_internal
+    restart: unless-stopped
+
+networks:
+  search_internal:
+    driver: bridge
 
 volumes:
-  es_data:
-  es_certs:
+  os_dev_data:

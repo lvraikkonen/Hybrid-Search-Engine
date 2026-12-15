@@ -1,0 +1,558 @@
+"""Git-Diff incremental sync engine: SQL Server / SQL dump -> Git mirror -> OpenSearch."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+from typing import Any, Iterator
+from zoneinfo import ZoneInfo
+
+from .config import Settings
+from .opensearch import BulkAction, OpenSearchClient
+from .sources import DocumentSource
+from .transform import build_opensearch_document, normalize_source_row, serialize_snapshot_json
+
+
+logger = logging.getLogger(__name__)
+
+DOC_RELPATH_RE = re.compile(r"^docs/([1-9][0-9]*)\.json$")
+
+
+class SyncAlreadyRunningError(RuntimeError):
+    """Raised when another sync process holds the exclusive `.sync.lock`."""
+
+
+class SyncExecutionError(RuntimeError):
+    """Raised when OpenSearch bulk indexing fails; cursor MUST NOT advance."""
+
+    def __init__(self, message: str, failures: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(message)
+        self.failures = failures or []
+
+
+@dataclass
+class SyncReport:
+    status: str  # "ok" | "already_running"
+    mode: str  # "incremental" | "bootstrap" | "full_reconcile" | "noop" | "skipped"
+    head_commit: str | None
+    previous_commit: str | None
+    target_index: str | None
+    total_snapshot_docs: int
+    expected_active_docs: int
+    git_committed: bool
+    indexed: int
+    deleted: int
+    not_found: int
+    batches: int
+    reconcile_indexed_count: int | None
+    reconcile_count_match: bool | None
+    reconcile_purged_inactive: int
+    synced_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "mode": self.mode,
+            "head_commit": self.head_commit,
+            "previous_commit": self.previous_commit,
+            "target_index": self.target_index,
+            "total_snapshot_docs": self.total_snapshot_docs,
+            "expected_active_docs": self.expected_active_docs,
+            "git_committed": self.git_committed,
+            "indexed": self.indexed,
+            "deleted": self.deleted,
+            "not_found": self.not_found,
+            "batches": self.batches,
+            "reconcile_indexed_count": self.reconcile_indexed_count,
+            "reconcile_count_match": self.reconcile_count_match,
+            "reconcile_purged_inactive": self.reconcile_purged_inactive,
+            "synced_at": self.synced_at,
+        }
+
+
+def _now_iso(tz_name: str) -> str:
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:  # noqa: BLE001
+        tz = timezone.utc
+    return datetime.now(tz).isoformat(timespec="seconds")
+
+
+@contextmanager
+def acquire_sync_lock(lock_path: Path) -> Iterator[None]:
+    """Exclusive non-blocking POSIX lock shared by nightly daemon and manual sync_once (§5.3)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as err:
+            raise SyncAlreadyRunningError(f"sync already running (lock held: {lock_path})") from err
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("GIT_AUTHOR_NAME", "playbook-sync")
+    env.setdefault("GIT_AUTHOR_EMAIL", "playbook-sync@localhost")
+    env.setdefault("GIT_COMMITTER_NAME", "playbook-sync")
+    env.setdefault("GIT_COMMITTER_EMAIL", "playbook-sync@localhost")
+    # Ensure git outputs raw UTF-8 paths without octal quoting.
+    env["LC_ALL"] = "C.UTF-8" if os.name != "nt" else env.get("LC_ALL", "")
+    return env
+
+
+def _run_git(mirror_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", "-c", "core.quotepath=false", *args]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(mirror_dir),
+        env=_git_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return proc
+
+
+def ensure_git_mirror(mirror_dir: Path) -> Path:
+    mirror_dir.mkdir(parents=True, exist_ok=True)
+    docs_dir = mirror_dir / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+    gitignore = mirror_dir / ".gitignore"
+    desired_ignore = ".sync_state.json\n.sync_state.json.tmp*\n.sync.lock\n"
+    if not gitignore.exists() or gitignore.read_text(encoding="utf-8") != desired_ignore:
+        gitignore.write_text(desired_ignore, encoding="utf-8")
+
+    if not (mirror_dir / ".git").exists():
+        _run_git(mirror_dir, "init")
+    return docs_dir
+
+
+def write_snapshot_to_mirror(
+    mirror_dir: Path,
+    raw_rows: list[dict[str, Any]],
+    *,
+    tz_name: str = "Asia/Shanghai",
+) -> tuple[str | None, bool, int, int]:
+    """Deterministically materialize all rows into docs/{id}.json and commit if changed.
+
+    Returns: (head_commit, committed, total_docs, active_docs).
+    """
+    docs_dir = ensure_git_mirror(mirror_dir)
+    normalized_by_id: dict[int, dict[str, Any]] = {}
+    for row in raw_rows:
+        norm = normalize_source_row(row)
+        doc_id = norm["id"]
+        if doc_id in normalized_by_id:
+            raise ValueError(f"Duplicate Document.Id detected during snapshot normalization: {doc_id}")
+        normalized_by_id[doc_id] = norm
+
+    # Write deterministic JSON files (only touch disk when bytes differ).
+    for doc_id in sorted(normalized_by_id):
+        target = docs_dir / f"{doc_id}.json"
+        content = serialize_snapshot_json(normalized_by_id[doc_id])
+        if not target.exists() or target.read_text(encoding="utf-8") != content:
+            target.write_text(content, encoding="utf-8")
+
+    # Delete files for rows physically deleted from SQL Server.
+    existing_ids = set(normalized_by_id)
+    for existing in list(docs_dir.glob("*.json")):
+        stem = existing.stem
+        if stem.isdigit() and int(stem) not in existing_ids:
+            existing.unlink()
+
+    active_docs = sum(1 for d in normalized_by_id.values() if d["status"] == 1)
+    total_docs = len(normalized_by_id)
+
+    status_out = _run_git(mirror_dir, "status", "--porcelain", "--", "docs/").stdout.strip()
+    committed = False
+    if status_out:
+        _run_git(mirror_dir, "add", "-A", "--", "docs/")
+        msg = f"snapshot: {_now_iso(tz_name)} (total={total_docs}, active={active_docs})"
+        _run_git(mirror_dir, "commit", "-m", msg)
+        committed = True
+
+    head_proc = _run_git(mirror_dir, "rev-parse", "HEAD", check=False)
+    head_commit = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    return head_commit, committed, total_docs, active_docs
+
+
+def load_sync_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_sync_state_atomic(state_path: Path, state: dict[str, Any]) -> None:
+    """Atomically write `.sync_state.json` via sibling temp file + fsync + os.replace (§5.3)."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
+    payload = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, state_path)
+
+
+def count_expected_active_docs(mirror_dir: Path) -> int | None:
+    """Count files in Git mirror `docs/*.json` with `status == 1` (§3.2 & §5.5)."""
+    docs_dir = mirror_dir / "docs"
+    if not docs_dir.exists():
+        return None
+    count = 0
+    for path in docs_dir.glob("*.json"):
+        if not path.stem.isdigit():
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("status") == 1:
+                count += 1
+        except (OSError, json.JSONDecodeError):
+            continue
+    return count
+
+
+def _commit_exists(mirror_dir: Path, commit: str | None) -> bool:
+    if not commit:
+        return False
+    proc = _run_git(mirror_dir, "cat-file", "-e", f"{commit}^{{commit}}", check=False)
+    return proc.returncode == 0
+
+
+def _collect_all_doc_actions(mirror_dir: Path, *, synced_commit: str, include_deletes: bool) -> list[BulkAction]:
+    docs_dir = mirror_dir / "docs"
+    actions: list[BulkAction] = []
+    for path in sorted(docs_dir.glob("*.json"), key=lambda p: int(p.stem) if p.stem.isdigit() else 0):
+        if not path.stem.isdigit():
+            continue
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc_id = str(doc["id"])
+        if doc["status"] == 1:
+            actions.append(BulkAction("index", doc_id, build_opensearch_document(doc, synced_commit=synced_commit)))
+        elif include_deletes:
+            actions.append(BulkAction("delete", doc_id))
+    return actions
+
+
+def _collect_diff_actions(mirror_dir: Path, from_commit: str, to_commit: str) -> list[BulkAction]:
+    """Extract A/M/D document operations via `git diff --name-status --no-renames` (§5.3 & §5.4)."""
+    diff_out = _run_git(
+        mirror_dir,
+        "diff",
+        "--name-status",
+        "--no-renames",
+        f"{from_commit}..{to_commit}",
+        "--",
+        "docs/",
+    ).stdout
+
+    actions: list[BulkAction] = []
+    for raw_line in diff_out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        change_type, relpath = parts[0].strip(), parts[1].strip()
+        match = DOC_RELPATH_RE.match(relpath)
+        if not match:
+            continue
+        doc_id = match.group(1)
+
+        if change_type.startswith("D"):
+            actions.append(BulkAction("delete", doc_id))
+            continue
+
+        file_path = mirror_dir / relpath
+        if not file_path.exists():
+            actions.append(BulkAction("delete", doc_id))
+            continue
+
+        doc = json.loads(file_path.read_text(encoding="utf-8"))
+        if doc["status"] == 1:
+            actions.append(BulkAction("index", doc_id, build_opensearch_document(doc, synced_commit=to_commit)))
+        else:
+            # Status=0 (disabled): physically remove from OpenSearch (§5.4).
+            actions.append(BulkAction("delete", doc_id))
+    return actions
+
+
+def run_post_sync_reconciliation(
+    os_client: OpenSearchClient,
+    *,
+    read_alias: str,
+    write_alias: str,
+    expected_active_docs: int,
+) -> tuple[int, bool, int]:
+    """Run §5.5 daily reconciliation (never rolls back already committed writes):
+
+    1. Status reconciliation: find and force-delete any indexed doc where `status != 1`.
+    2. Count reconciliation: compare Git mirror active doc count against OpenSearch `_count`.
+    """
+    purged = 0
+    try:
+        stray_resp = os_client.search(
+            read_alias,
+            {
+                "size": 1000,
+                "_source": False,
+                "query": {"bool": {"must_not": [{"term": {"status": 1}}]}},
+            },
+        )
+        stray_hits = stray_resp.get("hits", {}).get("hits", [])
+        if stray_hits:
+            stray_ids = [str(hit["_id"]) for hit in stray_hits]
+            logger.warning("Reconciliation found %d non-active docs in %s; force-deleting: %s", len(stray_ids), read_alias, stray_ids)
+            del_actions = [BulkAction("delete", doc_id) for doc_id in stray_ids]
+            failures, counts = os_client.bulk_execute(write_alias, del_actions, refresh=True)
+            purged = counts["deleted"]
+            if failures:
+                logger.error("Reconciliation force-delete encountered failures: %s", failures)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Post-sync status reconciliation error (non-fatal): %s", exc)
+
+    indexed_count = -1
+    count_match = False
+    try:
+        indexed_count = os_client.count(read_alias)
+        count_match = indexed_count == expected_active_docs
+        if not count_match:
+            logger.error(
+                "Post-sync count mismatch: OpenSearch %s has %d docs, Git mirror has %d active (status=1) docs",
+                read_alias,
+                indexed_count,
+                expected_active_docs,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Post-sync count reconciliation error (non-fatal): %s", exc)
+
+    return indexed_count, count_match, purged
+
+
+def run_sync(
+    settings: Settings,
+    source: DocumentSource,
+    os_client: OpenSearchClient,
+    *,
+    full_reconcile: bool = False,
+) -> SyncReport:
+    """Execute one full lock-protected sync cycle (§5.3–§5.6)."""
+    with acquire_sync_lock(settings.sync_lock_path):
+        raw_rows = source.fetch_documents()
+        head_commit, git_committed, total_docs, active_docs = write_snapshot_to_mirror(
+            settings.doc_mirror_dir,
+            raw_rows,
+            tz_name=settings.sync_timezone,
+        )
+
+        state = load_sync_state(settings.sync_state_path)
+        prev_commit = state.get("last_synced_commit")
+        now_str = _now_iso(settings.sync_timezone)
+
+        if head_commit is None:
+            # Source has 0 rows and Git repo has never had a commit.
+            backing_index, _ = os_client.ensure_index_and_aliases(
+                settings.index_prefix,
+                synonyms_path=settings.synonyms_path,
+                read_alias=settings.read_alias,
+                write_alias=settings.write_alias,
+            )
+            indexed_count, count_match, purged = run_post_sync_reconciliation(
+                os_client,
+                read_alias=settings.read_alias,
+                write_alias=settings.write_alias,
+                expected_active_docs=0,
+            )
+            save_sync_state_atomic(
+                settings.sync_state_path,
+                {
+                    "expected_doc_count": 0,
+                    "last_sync_at": now_str,
+                    "last_synced_commit": None,
+                    "mode": "noop",
+                    "target_index": backing_index,
+                },
+            )
+            return SyncReport(
+                status="ok",
+                mode="noop",
+                head_commit=None,
+                previous_commit=prev_commit,
+                target_index=backing_index,
+                total_snapshot_docs=0,
+                expected_active_docs=0,
+                git_committed=False,
+                indexed=0,
+                deleted=0,
+                not_found=0,
+                batches=0,
+                reconcile_indexed_count=indexed_count,
+                reconcile_count_match=count_match,
+                reconcile_purged_inactive=purged,
+                synced_at=now_str,
+            )
+
+        if full_reconcile:
+            # §5.6 Blue-green full rebuild from Git HEAD + atomic read/write alias swap.
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+            new_index = f"{settings.index_prefix}-{stamp}-{secrets.token_hex(2)}"
+            os_client.create_index(
+                new_index,
+                synonyms_path=settings.synonyms_path,
+                include_aliases=False,
+            )
+            actions = _collect_all_doc_actions(settings.doc_mirror_dir, synced_commit=head_commit, include_deletes=False)
+            failures, totals = os_client.bulk_execute(new_index, actions, refresh=True)
+            if failures:
+                # Clean up broken staging index; live aliases and sync_state remain untouched!
+                try:
+                    os_client.delete_index(new_index)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed to clean up staging index %s after bulk error", new_index)
+                raise SyncExecutionError(
+                    f"Full-reconcile bulk write failed on {len(failures)} items; cursor preserved",
+                    failures=failures,
+                )
+
+            old_indices = os_client.atomic_swap_aliases(
+                new_index,
+                read_alias=settings.read_alias,
+                write_alias=settings.write_alias,
+            )
+            for old_idx in old_indices:
+                try:
+                    os_client.delete_index(old_idx)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to drop retired index %s after alias swap: %s", old_idx, exc)
+
+            save_sync_state_atomic(
+                settings.sync_state_path,
+                {
+                    "expected_doc_count": active_docs,
+                    "last_sync_at": now_str,
+                    "last_synced_commit": head_commit,
+                    "mode": "full_reconcile",
+                    "target_index": new_index,
+                },
+            )
+            indexed_count, count_match, purged = run_post_sync_reconciliation(
+                os_client,
+                read_alias=settings.read_alias,
+                write_alias=settings.write_alias,
+                expected_active_docs=active_docs,
+            )
+            return SyncReport(
+                status="ok",
+                mode="full_reconcile",
+                head_commit=head_commit,
+                previous_commit=prev_commit,
+                target_index=new_index,
+                total_snapshot_docs=total_docs,
+                expected_active_docs=active_docs,
+                git_committed=git_committed,
+                indexed=totals["indexed"],
+                deleted=totals["deleted"],
+                not_found=totals["not_found"],
+                batches=totals["batches"],
+                reconcile_indexed_count=indexed_count,
+                reconcile_count_match=count_match,
+                reconcile_purged_inactive=purged,
+                synced_at=now_str,
+            )
+
+        # Standard path: ensure target backing index & aliases exist.
+        backing_index, newly_created = os_client.ensure_index_and_aliases(
+            settings.index_prefix,
+            synonyms_path=settings.synonyms_path,
+            read_alias=settings.read_alias,
+            write_alias=settings.write_alias,
+        )
+
+        # Decide between bootstrap (empty index / missing cursor) vs incremental diff vs noop.
+        current_index_count = os_client.count(settings.read_alias)
+        need_bootstrap = (
+            newly_created
+            or not _commit_exists(settings.doc_mirror_dir, prev_commit)
+            or (current_index_count == 0 and active_docs > 0)
+        )
+
+        if need_bootstrap:
+            mode = "bootstrap"
+            actions = _collect_all_doc_actions(settings.doc_mirror_dir, synced_commit=head_commit, include_deletes=True)
+        elif prev_commit != head_commit:
+            mode = "incremental"
+            actions = _collect_diff_actions(settings.doc_mirror_dir, prev_commit, head_commit)
+        else:
+            mode = "noop"
+            actions = []
+
+        failures, totals = os_client.bulk_execute(settings.write_alias, actions, refresh=True)
+        if failures:
+            raise SyncExecutionError(
+                f"Sync ({mode}) bulk write failed on {len(failures)} items; cursor NOT advanced",
+                failures=failures,
+            )
+
+        # Advance cursor atomically ONLY after all bulk item checks pass (§5.3 step 9).
+        save_sync_state_atomic(
+            settings.sync_state_path,
+            {
+                "expected_doc_count": active_docs,
+                "last_sync_at": now_str,
+                "last_synced_commit": head_commit,
+                "mode": mode,
+                "target_index": backing_index,
+            },
+        )
+
+        indexed_count, count_match, purged = run_post_sync_reconciliation(
+            os_client,
+            read_alias=settings.read_alias,
+            write_alias=settings.write_alias,
+            expected_active_docs=active_docs,
+        )
+
+        return SyncReport(
+            status="ok",
+            mode=mode,
+            head_commit=head_commit,
+            previous_commit=prev_commit,
+            target_index=backing_index,
+            total_snapshot_docs=total_docs,
+            expected_active_docs=active_docs,
+            git_committed=git_committed,
+            indexed=totals["indexed"],
+            deleted=totals["deleted"],
+            not_found=totals["not_found"],
+            batches=totals["batches"],
+            reconcile_indexed_count=indexed_count,
+            reconcile_count_match=count_match,
+            reconcile_purged_inactive=purged,
+            synced_at=now_str,
+        )

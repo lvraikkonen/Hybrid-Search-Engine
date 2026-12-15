@@ -1,5 +1,8 @@
 # Local credentials, synchronization state and logs. Preserve for restart/recovery.
 .local/
+.env
+.env.dev
+.env.prod
 
 # Rebuilt from uv.lock and src/; do not commit generated runtime files.
 .venv/
