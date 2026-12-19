@@ -42,6 +42,29 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     return default
 
 
+def _parse_optional_bool(raw: str | None) -> bool | None:
+    if raw is None or raw.strip() == "":
+        return None
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean environment value: {raw!r}")
+
+
+def _parse_optional_int(raw: str | None, *, name: str, min_value: int | None = None) -> int | None:
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError as err:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from err
+    if min_value is not None and value < min_value:
+        raise ValueError(f"Environment variable {name} must be >= {min_value}, got {value}")
+    return value
+
+
 def _parse_api_keys(raw: str) -> tuple[str, ...]:
     """Support comma-separated API keys for zero-downtime key rotation."""
     return tuple(k.strip() for k in raw.split(",") if k.strip())
@@ -62,6 +85,8 @@ class Settings:
     api_keys: tuple[str, ...]
     api_bind_host: str
     api_port: int
+    api_docs_enabled: bool
+    api_workers: int
     portal_doc_base_url: str
     search_timeout_seconds: float
     minimum_should_match: str
@@ -73,6 +98,16 @@ class Settings:
     sync_source_mode: str
     local_sql_dump_path: Path
     mssql_conn_str: str
+    mssql_driver: str
+    mssql_server: str
+    mssql_port: int | None
+    mssql_database: str
+    mssql_user: str
+    mssql_password: str
+    mssql_encrypt: bool | None
+    mssql_trust_server_certificate: bool | None
+    mssql_timeout_seconds: int | None
+    mssql_readonly: bool
     sync_cron_schedule: str
     sync_timezone: str
 
@@ -137,6 +172,7 @@ class Settings:
             synonyms_path = (ROOT / synonyms_path).resolve()
 
         api_port_raw = get("API_PORT", get("API_HOST_PORT", "8080"))
+        api_workers_raw = _parse_optional_int(get("API_WORKERS", ""), name="API_WORKERS", min_value=1)
 
         return cls(
             app_env=app_env,
@@ -152,6 +188,8 @@ class Settings:
             api_keys=_parse_api_keys(get("SEARCH_API_KEY", "")),
             api_bind_host=get("API_BIND_HOST", "127.0.0.1"),
             api_port=int(api_port_raw),
+            api_docs_enabled=_parse_bool(get("API_DOCS_ENABLED", ""), app_env != "production"),
+            api_workers=api_workers_raw or 1,
             portal_doc_base_url=get("PORTAL_DOC_BASE_URL", "").rstrip("/"),
             search_timeout_seconds=float(get("SEARCH_TIMEOUT_SECONDS", "5.0")),
             minimum_should_match=get("SEARCH_MIN_SHOULD_MATCH", "2<50%"),
@@ -163,6 +201,20 @@ class Settings:
             sync_source_mode=get("SYNC_SOURCE_MODE", "sql-dump").lower(),
             local_sql_dump_path=sql_dump_path,
             mssql_conn_str=get("MSSQL_CONN_STR", ""),
+            mssql_driver=get("MSSQL_DRIVER", "auto").strip().lower(),
+            mssql_server=get("MSSQL_SERVER", ""),
+            mssql_port=_parse_optional_int(get("MSSQL_PORT", ""), name="MSSQL_PORT", min_value=1),
+            mssql_database=get("MSSQL_DATABASE", ""),
+            mssql_user=get("MSSQL_USER", ""),
+            mssql_password=get("MSSQL_PASSWORD", ""),
+            mssql_encrypt=_parse_optional_bool(get("MSSQL_ENCRYPT", "")),
+            mssql_trust_server_certificate=_parse_optional_bool(get("MSSQL_TRUST_SERVER_CERTIFICATE", "")),
+            mssql_timeout_seconds=_parse_optional_int(
+                get("MSSQL_TIMEOUT_SECONDS", ""),
+                name="MSSQL_TIMEOUT_SECONDS",
+                min_value=1,
+            ),
+            mssql_readonly=_parse_bool(get("MSSQL_READONLY", ""), True),
             sync_cron_schedule=get("SYNC_CRON_SCHEDULE", "0 2 * * *"),
             sync_timezone=get("SYNC_TIMEZONE", "Asia/Shanghai"),
         )

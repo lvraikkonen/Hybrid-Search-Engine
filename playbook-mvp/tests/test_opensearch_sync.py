@@ -24,7 +24,7 @@ from playbook_search.sync import (
     load_sync_state,
     run_sync,
 )
-from playbook_search.sync_daemon import CronSchedule
+from playbook_search.sync_daemon import CronSchedule, _run_scheduled_cycle
 from playbook_search.transform import clean_language_body, normalize_source_row, serialize_snapshot_json
 
 
@@ -355,6 +355,18 @@ class SyncEngineTests(unittest.TestCase):
 
         sunday = CronSchedule("0 4 * * 7")
         self.assertTrue(sunday.matches(datetime(2026, 12, 13, 4, 0)))  # Sunday
+
+    def test_sync_daemon_cycle_catches_source_config_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pb-daemon-err-") as tmp:
+            bad_settings = Settings.from_env(
+                {
+                    "APP_ENV": "test",
+                    "SYNC_SOURCE_MODE": "mssql",
+                    "DOC_MIRROR_DIR": tmp,
+                    # Intentionally missing MSSQL_CONN_STR / MSSQL_SERVER -> must log, not crash daemon
+                }
+            )
+            _run_scheduled_cycle(bad_settings)
 
     def test_sql_dump_source_and_html_table_cleaning(self) -> None:
         docs = SqlDumpSource(ROOT / "data/playbook-sampledata.sql").fetch_documents()

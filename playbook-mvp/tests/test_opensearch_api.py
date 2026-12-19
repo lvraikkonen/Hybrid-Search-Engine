@@ -3,29 +3,28 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-import http.client
 import json
 from pathlib import Path
 import sys
 import tempfile
-import threading
 import unittest
 from typing import Any
+
+from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from playbook_search.config import Settings
-from playbook_search.opensearch import OpenSearchTimeoutError, OpenSearchUnavailableError
+from playbook_search.opensearch import OpenSearchError, OpenSearchTimeoutError, OpenSearchUnavailableError
 from playbook_search.search import (
     SearchAPIError,
-    build_search_dsl,
     evaluate_healthz,
     execute_search,
     validate_search_request,
 )
-from playbook_search.server import create_server
+from playbook_search.server import _redact_url, _verify_api_key, create_app
 
 
 class StubSearchOpenSearchClient:
@@ -265,6 +264,13 @@ class SearchContractTests(unittest.TestCase):
                 execute_search({"allowDocumentIds": [101], "keyword": "续订"}, request_id="req_u", settings=settings, os_client=stub)  # type: ignore[arg-type]
             self.assertEqual((ctx.exception.status, ctx.exception.code), (503, "upstream_unavailable"))
 
+            # Generic OpenSearchError must NOT leak raw internal exception details to callers
+            stub.next_search_exc = OpenSearchError("internal cluster host 10.0.0.9 failed")
+            with self.assertRaises(SearchAPIError) as ctx:
+                execute_search({"allowDocumentIds": [101], "keyword": "续订"}, request_id="req_e", settings=settings, os_client=stub)  # type: ignore[arg-type]
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (503, "upstream_unavailable"))
+            self.assertNotIn("10.0.0.9", ctx.exception.message)
+
     def test_healthz_three_states(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._settings(Path(tmp))
@@ -318,61 +324,141 @@ class SearchContractTests(unittest.TestCase):
             self.assertEqual(code, 503)
             self.assertEqual(body["status"], "degraded")
 
-    def test_http_server_auth_payload_limit_and_healthz(self) -> None:
+    def test_fastapi_auth_validation_payload_limit_errors_and_healthz(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            settings = self._settings(Path(tmp), API_BIND_HOST="127.0.0.1", API_PORT="0")
+            settings = self._settings(Path(tmp))
             stub = StubSearchOpenSearchClient()
-            server = create_server(settings, os_client=stub)  # type: ignore[arg-type]
-            port = server.server_address[1]
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                def call(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                    try:
-                        conn.request(method, path, body=body, headers=headers or {})
-                        resp = conn.getresponse()
-                        return resp.status, dict(resp.getheaders()), json.loads(resp.read().decode("utf-8"))
-                    finally:
-                        conn.close()
+            app = create_app(settings, os_client=stub)  # type: ignore[arg-type]
+            client = TestClient(app, raise_server_exceptions=False)
 
-                # Missing X-Api-Key -> 401
-                status, _, data = call("POST", "/api/v1/search", b"{}")
-                self.assertEqual(status, 401)
-                self.assertEqual(data["error"]["code"], "invalid_api_key")
+            # Missing X-Api-Key -> 401
+            resp = client.post("/api/v1/search", content=b"{}", headers={"Content-Type": "application/json"})
+            self.assertEqual(resp.status_code, 401)
+            self.assertEqual(resp.json()["error"]["code"], "invalid_api_key")
+            self.assertEqual(resp.headers.get("cache-control"), "no-store")
+            self.assertTrue(resp.headers.get("x-request-id"))
 
-                # Rotated secondary X-Api-Key + valid payload -> 200 + echoed requestId
-                payload = json.dumps({"allowDocumentIds": [101], "keyword": "续订"}).encode("utf-8")
-                status, hdrs, data = call(
-                    "POST",
+            # Non-ASCII X-Api-Key (direct unit check + raw latin-1 wire bytes) -> 401, never 500!
+            self.assertFalse(_verify_api_key("caf\u00e9", ("key-primary",)))
+            self.assertFalse(_verify_api_key("中文密钥", ("key-primary",)))
+            resp = client.post(
+                "/api/v1/search",
+                content=b"{}",
+                headers=[(b"content-type", b"application/json"), (b"x-api-key", b"caf\xe9")],
+            )
+            self.assertEqual(resp.status_code, 401)
+            self.assertEqual(resp.json()["error"]["code"], "invalid_api_key")
+
+            # URL credential redaction helper
+            self.assertEqual(_redact_url("https://admin:s3cret@os.internal:9200"), "https://***@os.internal:9200")
+            self.assertEqual(_redact_url("http://127.0.0.1:29200"), "http://127.0.0.1:29200")
+
+            # Rotated secondary X-Api-Key + valid payload -> 200 + echoed requestId
+            resp = client.post(
+                "/api/v1/search",
+                json={"allowDocumentIds": [101], "keyword": "续订"},
+                headers={"X-Api-Key": "key-secondary", "X-Request-Id": "trace-42"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertEqual(data["requestId"], "trace-42")
+            self.assertEqual(resp.headers.get("x-request-id"), "trace-42")
+            self.assertEqual(data["total"], 1)
+            self.assertEqual(data["items"][0]["TextFormatType"], 1)
+
+            # Strict fail-closed validation returns 400 (NOT FastAPI/Pydantic 422!)
+            for bad_body in (
+                {"keyword": "续订"},
+                {"allowDocumentIds": [101], "keyword": "续订", "businessCategory": "0"},
+                {"allowDocumentIds": [101], "keyword": "续订", "highlight": "true"},
+            ):
+                resp = client.post(
                     "/api/v1/search",
-                    payload,
-                    {"Content-Type": "application/json", "X-Api-Key": "key-secondary", "X-Request-Id": "trace-42"},
+                    json=bad_body,
+                    headers={"X-Api-Key": "key-primary"},
                 )
-                self.assertEqual(status, 200)
-                self.assertEqual(data["requestId"], "trace-42")
-                self.assertEqual(hdrs.get("X-Request-Id"), "trace-42")
-                self.assertEqual(data["total"], 1)
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json()["error"]["code"], "invalid_request")
 
-                # Payload > 1 MB -> 413
-                oversized = b'{"allowDocumentIds":[1],"keyword":"' + (b"a" * (1024 * 1024 + 32)) + b'"}'
-                status, _, data = call(
-                    "POST",
-                    "/api/v1/search",
-                    oversized,
-                    {"Content-Type": "application/json", "X-Api-Key": "key-primary"},
-                )
-                self.assertEqual(status, 413)
-                self.assertEqual(data["error"]["code"], "payload_too_large")
+            # Malformed JSON -> 400
+            resp = client.post(
+                "/api/v1/search",
+                content=b"{not-json",
+                headers={"Content-Type": "application/json", "X-Api-Key": "key-primary"},
+            )
+            self.assertEqual(resp.status_code, 400)
+            self.assertEqual(resp.json()["error"]["code"], "invalid_request")
 
-                # GET /healthz needs no X-Api-Key
-                status, _, data = call("GET", "/healthz")
-                self.assertEqual(status, 200)
-                self.assertIn(data["status"], ("ok", "stale"))
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=5)
+            # Payload > 1 MB -> 413
+            oversized = b'{"allowDocumentIds":[1],"keyword":"' + (b"a" * (1024 * 1024 + 32)) + b'"}'
+            resp = client.post(
+                "/api/v1/search",
+                content=oversized,
+                headers={"Content-Type": "application/json", "X-Api-Key": "key-primary"},
+            )
+            self.assertEqual(resp.status_code, 413)
+            self.assertEqual(resp.json()["error"]["code"], "payload_too_large")
+
+            # Method not allowed (405) and route not found (404) use unified error JSON
+            resp = client.get("/api/v1/search")
+            self.assertEqual(resp.status_code, 405)
+            self.assertEqual(resp.json()["error"]["code"], "method_not_allowed")
+
+            resp = client.get("/no-such-route")
+            self.assertEqual(resp.status_code, 404)
+            self.assertEqual(resp.json()["error"]["code"], "not_found")
+
+            # Unhandled exception -> 500 internal_error with zero stack trace leak
+            stub.next_search_exc = RuntimeError("sensitive internal detail")
+            resp = client.post(
+                "/api/v1/search",
+                json={"allowDocumentIds": [101], "keyword": "续订"},
+                headers={"X-Api-Key": "key-primary"},
+            )
+            self.assertEqual(resp.status_code, 500)
+            body_500 = resp.json()
+            self.assertEqual(body_500["error"]["code"], "internal_error")
+            self.assertNotIn("sensitive internal detail", body_500["error"]["message"])
+            stub.next_search_exc = None
+
+            # GET /healthz needs no X-Api-Key
+            resp = client.get("/healthz")
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(resp.json()["status"], ("ok", "stale"))
+
+    def test_openapi_schema_and_docs_env_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = StubSearchOpenSearchClient()
+
+            # Non-production defaults to docs enabled
+            dev_app = create_app(self._settings(Path(tmp), APP_ENV="development"), os_client=stub)  # type: ignore[arg-type]
+            dev_client = TestClient(dev_app)
+            schema_resp = dev_client.get("/openapi.json")
+            self.assertEqual(schema_resp.status_code, 200)
+            spec = schema_resp.json()
+            self.assertIn("/api/v1/search", spec["paths"])
+            self.assertIn("/healthz", spec["paths"])
+            self.assertIn("APIKeyHeader", spec["components"]["securitySchemes"])
+            req_props = spec["paths"]["/api/v1/search"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            self.assertIn("allowDocumentIds", req_props)
+            self.assertIn("highlight", req_props)
+            item_props = spec["components"]["schemas"]["SearchResultItemSchema"]["properties"]
+            self.assertIn("TextFormatType", item_props)
+            self.assertEqual(dev_client.get("/docs").status_code, 200)
+
+            # Production defaults to docs disabled
+            prod_app = create_app(self._settings(Path(tmp), APP_ENV="production"), os_client=stub)  # type: ignore[arg-type]
+            prod_client = TestClient(prod_app)
+            self.assertEqual(prod_client.get("/docs").status_code, 404)
+            self.assertEqual(prod_client.get("/openapi.json").status_code, 404)
+
+            # Production with explicit API_DOCS_ENABLED=true enables internal OpenAPI/Swagger
+            prod_docs_app = create_app(
+                self._settings(Path(tmp), APP_ENV="production", API_DOCS_ENABLED="true"),
+                os_client=stub,  # type: ignore[arg-type]
+            )
+            prod_docs_client = TestClient(prod_docs_app)
+            self.assertEqual(prod_docs_client.get("/openapi.json").status_code, 200)
 
 
 if __name__ == "__main__":

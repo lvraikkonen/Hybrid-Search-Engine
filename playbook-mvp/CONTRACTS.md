@@ -1,5 +1,7 @@
 # Playbook MVP 契约 v1
 
+> **历史契约说明（2026-12-14 起）**：本文件冻结的是已退役的 S0–S6 Elasticsearch 9.5.4 + 逐用户 ES 身份/DLS + `api.py` 门户实现契约，仅作为历史证据保留。其中逐用户 ES 身份、DLS、`publication_state`/`lab_release`、旧 API 路由与页面约束不再适用于当前 OpenSearch 3.10.1 内网检索服务。当前有效契约与决策记录见 [docs/OPENSEARCH_3_10_MVP_PROPOSAL.md](docs/OPENSEARCH_3_10_MVP_PROPOSAL.md)（重点 §3、§5、§9）。
+
 冻结阶段：S0；S2–S6实现补充：2026-09-29。已实现本地入库、DLS、API、页面和手工同步。兼容字段、身份、API及S6同步/评测约束见下文和验证台账。
 
 ## 1. 来源、路径与版本

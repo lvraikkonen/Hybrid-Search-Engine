@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Playbook 本地搜索测试门户 · 21Vianet Blue Cloud 风格</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body class="mode-home">
+  <!-- ================= FIXED TOP HEADER (42px translucent -> solid on scroll) ================= -->
+  <header id="siteHeader" class="site-header">
+    <div class="header-left">
+      <button type="button" id="brandHomeBtn" class="brand-logo-btn" title="返回 Playbook 本地测试首页">
+        <svg class="brand-mark" viewBox="0 0 36 24" aria-hidden="true">
+          <path d="M18 1.5 3.5 10.2 18 19l14.5-8.8L18 1.5Z" fill="none" stroke="#114bed" stroke-width="2.4" stroke-linejoin="round"/>
+          <path d="M9.5 13.8 18 19l8.5-5.2" fill="none" stroke="#3973fa" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M12.5 8.8 18 5.5l5.5 3.3-5.5 3.4-5.5-3.4Z" fill="#114bed"/>
+        </svg>
+        <span class="brand-text-wrap">
+          <span class="brand-cn">世纪互联蓝云 <em class="local-env-tag">本地测试</em></span>
+          <span class="brand-en">Playbook Local Search Portal</span>
+        </span>
+      </button>
+
+      <button type="button" class="health-pill" data-action="open-health" title="查看 Search Web API /healthz 诊断">
+        <span class="health-dot dot-loading" data-health-dot></span>
+        <span data-health-text>检测中...</span>
+      </button>
+    </div>
+
+    <div class="header-spacer">
+      <!-- Expandable inline header search (matches learn-test.21vbluecloud.com) -->
+      <div id="headerSearchWrap" class="header-search-wrap">
+        <button type="button" id="headerSearchToggle" class="header-search-trigger" aria-label="打开顶部搜索" title="展开快捷搜索（按 / 聚焦）">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" fill="currentColor"/>
+          </svg>
+        </button>
+        <form id="headerSearchForm" class="header-search-form hidden" autocomplete="off">
+          <svg class="header-search-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" fill="currentColor"/>
+          </svg>
+          <input id="headerSearchInput" type="text" class="header-search-input" placeholder="输入关键词搜索 Playbook..." />
+          <button type="button" id="headerSearchClose" class="header-search-close" aria-label="关闭搜索">×</button>
+        </form>
+      </div>
+    </div>
+
+    <nav class="header-nav" aria-label="主导航">
+      <div class="nav-primary-group">
+        <button type="button" class="nav-link active" data-nav="home">首页</button>
+        <button type="button" class="nav-link" data-nav="nce">21VCA-E</button>
+        <button type="button" class="nav-link" data-nav="ospa">OSPA</button>
+      </div>
+
+      <div class="nav-utility-group">
+        <button type="button" class="nav-util-btn profile-trigger" data-action="toggle-profile-menu" aria-haspopup="listbox" aria-expanded="false" title="切换模拟门户登录身份">
+          <span class="profile-avatar-mini" data-profile-avatar>M</span>
+          <span data-profile-name>MSFT 内部员工</span>
+          <span class="profile-count-chip" data-profile-count>130篇</span>
+        </button>
+
+        <span class="nav-divider" aria-hidden="true"></span>
+
+        <div class="lang-dropdown-wrap">
+          <button type="button" id="langMenuBtn" class="nav-util-btn" aria-haspopup="menu" aria-expanded="false">
+            <svg class="globe-ico" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm6.9 6h-3.1a14.4 14.4 0 0 0-1.5-3.6A8.03 8.03 0 0 1 18.9 8ZM12 4.04c.84 1.2 1.5 2.54 1.9 3.96h-3.8c.4-1.42 1.06-2.76 1.9-3.96ZM4.26 14a8.12 8.12 0 0 1 0-4h3.38a16.5 16.5 0 0 0-.14 2c0 .68.05 1.35.14 2H4.26Zm.84 2h3.1c.34 1.3.85 2.52 1.5 3.6A8.03 8.03 0 0 1 5.1 16Zm3.1-8H5.1a8.03 8.03 0 0 1 4.6-3.6A14.4 14.4 0 0 0 8.2 8ZM12 19.96c-.84-1.2-1.5-2.54-1.9-3.96h3.8c-.4 1.42-1.06 2.76-1.9 3.96ZM14.34 14H9.66a14.7 14.7 0 0 1-.16-2c0-.68.06-1.35.16-2h4.68c.1.65.16 1.32.16 2s-.06 1.35-.16 2Zm.26 5.6c.65-1.08 1.16-2.3 1.5-3.6h3.1a8.03 8.03 0 0 1-4.6 3.6Zm1.76-5.6c.09-.65.14-1.32.14-2s-.05-1.35-.14-2h3.38a8.12 8.12 0 0 1 0 4h-3.38Z" fill="currentColor"/>
+            </svg>
+            <span id="headerLangLabel">中文/Chinese</span>
+            <svg class="caret-ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 7.5 10 12l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div id="langMenu" class="lang-menu hidden" role="menu">
+            <button type="button" class="lang-option active" data-lang="zh-cn" role="menuitem">中文 / Chinese (zh-cn)</button>
+            <button type="button" class="lang-option" data-lang="en-us" role="menuitem">English (en-us)</button>
+            <button type="button" class="lang-option" data-lang="both" role="menuitem">中英双语混搜 (both)</button>
+          </div>
+        </div>
+
+        <span class="nav-divider" aria-hidden="true"></span>
+
+        <button type="button" id="toggleInspectorBtn" class="inspector-nav-btn" title="展开/收起 S2S Search API 调试面板">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.4 16.6 4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0 4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z" fill="currentColor"/></svg>
+          <span>API 调试</span>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <!-- ================= HERO BANNER (shared 300px sky-blue isometric banner) ================= -->
+  <section class="hero-banner" aria-label="门户横幅">
+    <svg class="hero-art" viewBox="0 0 640 300" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+      <defs>
+        <linearGradient id="isoBlue" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72" />
+          <stop offset="100%" stop-color="#8cb6ff" stop-opacity="0.32" />
+        </linearGradient>
+        <linearGradient id="isoDeep" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#114bed" stop-opacity="0.22" />
+          <stop offset="100%" stop-color="#3973fa" stop-opacity="0.06" />
+        </linearGradient>
+      </defs>
+      <!-- Subtle isometric grid lines -->
+      <g stroke="#ffffff" stroke-opacity="0.35" stroke-width="1">
+        <line x1="180" y1="300" x2="460" y2="138" />
+        <line x1="250" y1="300" x2="530" y2="138" />
+        <line x1="320" y1="300" x2="600" y2="138" />
+        <line x1="220" y1="140" x2="500" y2="300" />
+        <line x1="290" y1="100" x2="570" y2="260" />
+        <line x1="360" y1="60" x2="640" y2="220" />
+      </g>
+      <!-- Floating isometric glass tiles -->
+      <polygon points="440,210 530,158 620,210 530,262" fill="url(#isoBlue)" stroke="#ffffff" stroke-opacity="0.8" />
+      <polygon points="440,210 530,262 530,278 440,226" fill="url(#isoDeep)" />
+      <polygon points="620,210 530,262 530,278 620,226" fill="#114bed" fill-opacity="0.16" />
+
+      <polygon points="365,165 445,118 525,165 445,212" fill="url(#isoBlue)" stroke="#ffffff" stroke-opacity="0.85" />
+      <polygon points="478,96 556,51 634,96 556,141" fill="url(#isoBlue)" stroke="#ffffff" stroke-opacity="0.75" />
+
+      <!-- Glowing analytics chart card -->
+      <rect x="495" y="102" width="64" height="68" rx="10" fill="#ffffff" fill-opacity="0.72" stroke="#ffffff" />
+      <rect x="508" y="136" width="8" height="22" rx="3" fill="#6397ff" />
+      <rect x="523" y="122" width="8" height="36" rx="3" fill="#114bed" />
+      <rect x="538" y="130" width="8" height="28" rx="3" fill="#3973fa" />
+
+      <!-- Soft ambient rings -->
+      <circle cx="540" cy="86" r="46" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1.5" />
+      <circle cx="430" cy="182" r="24" fill="#ffffff" fill-opacity="0.32" />
+    </svg>
+
+    <div class="hero-inner">
+      <h1 id="heroTitle" class="hero-title">Playbook 知识库检索门户</h1>
+      <p id="heroDesc" class="hero-desc">
+        此本地测试门户基于由世纪互联运营的微软智能云 Playbook 界面风格构建，实时对接 OpenSearch 3.10.1 Search Web API，支持按模拟身份验证权限过滤、中英文分词与高亮摘要。
+      </p>
+    </div>
+  </section>
+
+  <!-- ================= HOME VIEW ================= -->
+  <div id="homeView" class="home-view">
+    <section class="home-search-strip">
+      <div class="home-search-inner">
+        <form id="homeSearchForm" class="ant-search-row" autocomplete="off">
+          <div class="ant-input-affix">
+            <input
+              id="homeSearchInput"
+              type="text"
+              class="ant-input"
+              placeholder="输入关键词搜索 21VCA-E / OSPA 知识库文档（如：续订、预留实例、合同的生成、CICR）..."
+              aria-label="搜索 Playbook 知识库"
+              autofocus
+            />
+            <button type="button" id="homeClearBtn" class="input-clear-btn hidden" aria-label="清空输入" title="清空">×</button>
+          </div>
+          <button type="submit" class="ant-btn-primary">搜 索</button>
+          <button type="button" id="luckyBtn" class="ant-btn-default" title="从 32 题金标集随机抽取一条执行检索">随机金标试搜</button>
+        </form>
+
+        <div id="homeCustomIdsBar" class="custom-ids-bar hidden">
+          <label for="homeCustomIdsInput">自定义 allowDocumentIds：</label>
+          <input id="homeCustomIdsInput" type="text" placeholder="例如：25, 42, 47, 99" />
+          <span class="custom-ids-hint">用逗号分隔正整数 ID</span>
+        </div>
+
+        <div class="quick-chips-row">
+          <span class="quick-label">热门测试词：</span>
+          <div id="quickChips" class="quick-chips"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="home-manual-section">
+      <div class="home-manual-container">
+        <h2 class="section-heading">用户指导手册</h2>
+
+        <div class="manual-elevated-panel">
+          <h3 class="panel-subtitle">由世纪互联运营的微软智能云商务平台</h3>
+
+          <div class="playbook-cards-grid">
+            <!-- 21VCA-E (NCE) Card -->
+            <article class="playbook-card" data-card-biz="0">
+              <div class="card-top">
+                <div class="card-head-text">
+                  <h4 class="card-title">21VCA-E</h4>
+                  <span class="card-code-tag">BusinessCategory = 0 · NCE</span>
+                </div>
+                <svg class="card-iso-icon" viewBox="0 0 140 120" aria-hidden="true">
+                  <polygon points="70,12 124,42 70,72 16,42" fill="#ffffff" fill-opacity="0.88" stroke="#8cb6ff" stroke-width="1.5" />
+                  <polygon points="16,42 70,72 70,104 16,74" fill="#b5d3ff" fill-opacity="0.72" />
+                  <polygon points="124,42 70,72 70,104 124,74" fill="#3973fa" fill-opacity="0.32" />
+                  <polygon points="70,26 104,45 70,64 36,45" fill="#114bed" fill-opacity="0.18" />
+                </svg>
+              </div>
+              <p class="card-desc">
+                适用于由世纪互联运营的 Microsoft Azure 新商务模式（21VCA-E），涵盖签约流程、信用审核、预留实例（RI）、节省计划（Savings Plan）、计费账户管理及售后支持指南。
+              </p>
+              <div class="card-quick-links">
+                <button type="button" class="card-link-chip" data-card-query="预留实例" data-card-biz-filter="0">预留实例 (RI)</button>
+                <button type="button" class="card-link-chip" data-card-query="续订" data-card-biz-filter="0">续订设置</button>
+                <button type="button" class="card-link-chip" data-card-query="Savings Plan" data-card-biz-filter="0">Savings Plan</button>
+                <button type="button" class="card-link-chip" data-card-query="信用审核" data-card-biz-filter="0">信用审核</button>
+              </div>
+            </article>
+
+            <!-- OSPA Card -->
+            <article class="playbook-card" data-card-biz="1">
+              <div class="card-top">
+                <div class="card-head-text">
+                  <h4 class="card-title">OSPA</h4>
+                  <span class="card-code-tag">BusinessCategory = 1 · OSPA</span>
+                </div>
+                <svg class="card-iso-icon" viewBox="0 0 140 120" aria-hidden="true">
+                  <rect x="34" y="20" width="72" height="80" rx="12" fill="#ffffff" fill-opacity="0.86" stroke="#8cb6ff" stroke-width="1.5" />
+                  <rect x="48" y="38" width="44" height="7" rx="3.5" fill="#114bed" fill-opacity="0.7" />
+                  <rect x="48" y="54" width="34" height="6" rx="3" fill="#3973fa" fill-opacity="0.45" />
+                  <rect x="48" y="68" width="40" height="6" rx="3" fill="#6397ff" fill-opacity="0.4" />
+                  <circle cx="98" cy="84" r="18" fill="#e6f1ff" stroke="#114bed" stroke-width="2" />
+                  <path d="m91 84 5 5 10-11" fill="none" stroke="#114bed" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </div>
+              <p class="card-desc">
+                适用于世纪互联在线服务高级协议（OSPA），涵盖 Direct / Indirect 模式合同生成、OSPA 信用审核、企业门户账户与订阅管理、CICR 变更及权限划分说明。
+              </p>
+              <div class="card-quick-links">
+                <button type="button" class="card-link-chip" data-card-query="合同的生成" data-card-biz-filter="1">合同的生成</button>
+                <button type="button" class="card-link-chip" data-card-query="CICR" data-card-biz-filter="1">CICR 流程</button>
+                <button type="button" class="card-link-chip" data-card-query="取消订阅" data-card-biz-filter="1">取消订阅</button>
+                <button type="button" class="card-link-chip" data-card-query="访问权限" data-card-biz-filter="1">访问权限</button>
+              </div>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- ================= SEARCH RESULTS VIEW (matches /zh-cn/search) ================= -->
+  <div id="resultsView" class="results-view hidden">
+    <div id="serpWorkspace" class="serp-workspace">
+      <main class="serp-main">
+        <form id="serpSearchForm" class="ant-search-row serp-search-row" autocomplete="off">
+          <div class="ant-input-affix">
+            <input
+              id="serpSearchInput"
+              type="text"
+              class="ant-input"
+              placeholder="输入关键词..."
+              aria-label="搜索 Playbook 知识库"
+            />
+            <button type="button" id="serpClearBtn" class="input-clear-btn hidden" aria-label="清空输入" title="清空">×</button>
+          </div>
+          <button type="submit" class="ant-btn-primary">搜 索</button>
+        </form>
+
+        <!-- Ant Design Tabs Bar: 全部 | 21VCA-E | OSPA + compact dev controls -->
+        <div class="ant-tabs-bar">
+          <div class="ant-tabs-nav" role="tablist" aria-label="业务分类标签">
+            <button type="button" class="ant-tab active" data-biz="all" role="tab">全部</button>
+            <button type="button" class="ant-tab" data-biz="0" role="tab">21VCA-E</button>
+            <button type="button" class="ant-tab" data-biz="1" role="tab">OSPA</button>
+          </div>
+
+          <div class="serp-inline-controls">
+            <label class="highlight-switch" title="切换 POST /api/v1/search 的 highlight 参数">
+              <input type="checkbox" id="highlightToggle" checked />
+              <span>高亮命中词</span>
+            </label>
+
+            <div id="serpCustomIdsWrap" class="serp-custom-ids hidden">
+              <label for="serpCustomIdsInput">IDs:</label>
+              <input id="serpCustomIdsInput" type="text" placeholder="25, 42, 47, 99" />
+              <button type="button" id="applyCustomIdsBtn" class="mini-apply-btn">应用</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Result Count Summary (exact portal phrasing + dev telemetry) -->
+        <div class="result-summary-row">
+          <div id="resultStats" class="result-stats"></div>
+          <div id="resultTelemetry" class="result-telemetry"></div>
+        </div>
+
+        <div id="resultBanner" class="result-banner hidden"></div>
+        <div id="resultsContainer" class="results-list"></div>
+        <nav id="paginationBar" class="pagination-bar hidden" aria-label="分页导航"></nav>
+      </main>
+
+      <!-- Collapsible Right-Side API Inspector Drawer -->
+      <aside id="inspectorPanel" class="inspector-panel hidden" aria-label="API 联调调试面板">
+        <div class="inspector-header">
+          <div>
+            <h3>Search Web API 实时联调</h3>
+            <p id="inspectorEndpoint" class="inspector-endpoint">POST /api/v1/search</p>
+          </div>
+          <button type="button" id="closeInspectorBtn" class="icon-close-btn" aria-label="关闭调试面板">×</button>
+        </div>
+
+        <div class="inspector-sim-bar">
+          <span class="sim-label">Fail-Closed 安全边界演练：</span>
+          <div class="sim-btns">
+            <button type="button" class="sim-btn active" data-sim="normal">正常 S2S</button>
+            <button type="button" class="sim-btn" data-sim="missing_ids">缺 allowIds (400)</button>
+            <button type="button" class="sim-btn" data-sim="bad_key">错 Api-Key (401)</button>
+          </div>
+        </div>
+
+        <div id="inspectorMeta" class="inspector-meta"></div>
+
+        <div class="inspector-tabs">
+          <button type="button" class="insp-tab active" data-insp-tab="request">Request JSON</button>
+          <button type="button" class="insp-tab" data-insp-tab="response">Response JSON</button>
+          <button type="button" class="insp-tab" data-insp-tab="curl">等效 curl | jq</button>
+          <button type="button" id="copyInspectorBtn" class="insp-copy-btn">复制</button>
+        </div>
+
+        <pre id="inspectorCode" class="inspector-code">执行一次搜索即可查看完整 S2S 请求与响应。</pre>
+      </aside>
+    </div>
+  </div>
+
+  <!-- ================= TWO-BAND FOOTER (matches learn-test.21vbluecloud.com) ================= -->
+  <footer class="site-footer">
+    <div class="footer-upper">
+      <div class="footer-inner">
+        <p class="footer-notice">
+          本页面为 <strong>Playbook Search 本地搜索测试门户</strong>（视觉风格对齐测试系统门户，仅运行于本机回环地址）。检索请求经由本地模拟门户后端附加受控 <code>allowDocumentIds[]</code> 与 <code>X-Api-Key</code> 实时调用 OpenSearch 3.10.1 Search Web API。
+          <button type="button" class="footer-accent-link" data-action="open-health">查看 /healthz 集群状态 →</button>
+        </p>
+      </div>
+    </div>
+    <div class="footer-lower">
+      <div class="footer-inner footer-lower-flex">
+        <span>Playbook Local Search Portal · OpenSearch 3.10.1 + analysis-smartcn · 仅限本地开发与团队演示</span>
+        <div class="footer-lower-links">
+          <button type="button" class="footer-muted-link" id="footerInspectorBtn">API 联调面板</button>
+          <button type="button" class="footer-muted-link" data-action="open-health">健康诊断</button>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ================= SHARED PROFILE DROPDOWN POPOVER ================= -->
+  <div id="profileMenu" class="profile-menu hidden" role="listbox" aria-label="选择模拟测试身份">
+    <div class="profile-menu-header">
+      <div class="profile-menu-title">切换模拟门户登录身份</div>
+      <div class="profile-menu-sub">门户服务端解析 allowDocumentIds[] 并传给 Search API</div>
+    </div>
+    <div id="profileMenuList" class="profile-menu-list"></div>
+  </div>
+
+  <!-- ================= DOCUMENT READER DRAWER ================= -->
+  <div id="docDrawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="docDrawer" class="doc-drawer hidden" aria-label="文档原文预览">
+    <div class="doc-drawer-header">
+      <div class="doc-drawer-meta">
+        <span id="docBadgeBiz" class="biz-badge">21VCA-E</span>
+        <span id="docBadgeId" class="doc-id-chip">#--</span>
+        <span id="docBadgeSlug" class="doc-slug-chip"></span>
+      </div>
+      <button type="button" id="closeDocDrawerBtn" class="icon-close-btn" aria-label="关闭文档预览">×</button>
+    </div>
+    <div class="doc-drawer-title-bar">
+      <h2 id="docTitle"></h2>
+      <div class="doc-lang-tabs">
+        <button type="button" class="doc-lang-tab active" data-doc-lang="zh">中文正文</button>
+        <button type="button" class="doc-lang-tab" data-doc-lang="en">English</button>
+      </div>
+    </div>
+    <div id="docDrawerBody" class="doc-drawer-body"></div>
+  </aside>
+
+  <!-- ================= HEALTH MODAL ================= -->
+  <div id="healthModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="healthModalTitle">
+      <div class="modal-header">
+        <h3 id="healthModalTitle">Search Web API /healthz 实时诊断</h3>
+        <button type="button" id="closeHealthModalBtn" class="icon-close-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="healthModalSummary" class="health-grid"></div>
+      <pre id="healthModalJson" class="inspector-code modal-code"></pre>
+      <div class="modal-footer">
+        <button type="button" id="refreshHealthBtn" class="ant-btn-primary">立即刷新 /healthz</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

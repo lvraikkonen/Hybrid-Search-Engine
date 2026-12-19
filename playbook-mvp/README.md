@@ -2,7 +2,7 @@
 
 Playbook 知识库内网检索服务：基于 **OpenSearch `3.10.1` + `analysis-smartcn`**，采用**门户后端内网 S2S 调用（`allowDocumentIds[]` + `Status == 1` 双重过滤）**与**夜间 SQL Server → Git Snapshot Diff → OpenSearch 增量同步**架构。
 
-完整架构设计与接口契约见 [OPENSEARCH_3_10_MVP_PROPOSAL.md](docs/OPENSEARCH_3_10_MVP_PROPOSAL.md)。
+完整架构设计与接口契约见 [OPENSEARCH_3_10_MVP_PROPOSAL.md](docs/OPENSEARCH_3_10_MVP_PROPOSAL.md)；面向门户后端开发的精简接口手册见 [SEARCH_API_INTEGRATION_GUIDE.md](docs/SEARCH_API_INTEGRATION_GUIDE.md)。
 
 ## 运行要求
 
@@ -42,10 +42,11 @@ uv run python -B -m playbook_search.sync_once --full-reconcile
 
 同步镜像仓与游标状态保存在 `.local/doc-mirror/`（含 `docs/{id}.json`、`.sync_state.json` 与 `.sync.lock`）。
 
-### 3. 启动 Search Web API 并联调
+### 3. 启动 FastAPI Search Web API 并联调
 
 ```bash
-# 默认监听 http://127.0.0.1:18081（读取 .env.dev）
+# 默认监听 http://127.0.0.1:18081（FastAPI + Uvicorn，读取 .env.dev）
+# 开发环境自动开启 Swagger UI：http://127.0.0.1:18081/docs 与 /openapi.json
 uv run python -B -m playbook_search.server
 ```
 
@@ -65,7 +66,35 @@ curl -s -X POST http://127.0.0.1:18081/api/v1/search \
     "language": "zh-cn",
     "page": 1,
     "pageSize": 10
-  }' | python3 -m json.tool
+  }' | python3 -m json.tool --no-ensure-ascii
+```
+
+### 4. 启动本地搜索测试门户（仿测试系统 Playbook 风格，开发与演示用）
+
+```bash
+# 一键启动本地搜索测试门户（默认 http://127.0.0.1:18088）
+# 若 18081 的 Search Web API 尚未单独启动，门户会自动在内嵌线程拉起它并走真实 S2S 链路
+uv run python -B tools/local_portal.py
+```
+
+浏览器打开 `http://127.0.0.1:18088` 即可进行交互式检索测试与演示：
+- 页面视觉对齐 `learn-test.21vbluecloud.com`（44px 半透明固定顶栏 + 顶栏展开搜索、冰蓝色等距横幅、`用户指导手册` 21VCA-E / OSPA 双卡片、Ant Design 搜索页 `全部 / 21VCA-E / OSPA` 标签与 `#ffeb9c` 高亮摘要），同时保留本地测试标识与文档原文抽屉；
+- 右上角支持切换模拟测试身份（`MSFT` / `21V` / `Partner 仅 NCE` / `Partner 仅 OSPA` / `空权限 []` / `自定义 allowDocumentIds`），服务端实时解析权限并调用真实 `POST /api/v1/search`；
+- 右上角 **API 调试面板** 可查看每次请求的真实 Request/Response JSON、复制等效 `curl | jq` 命令，并一键演练缺 `allowDocumentIds`（400）与错 `X-Api-Key`（401）边界拦截。
+
+## SQL Server 源库连通性与干跑自检（内网环境）
+
+在 `.env.dev`（或 `.env.prod`）中填入 `MSSQL_CONN_STR` 或结构化 `MSSQL_SERVER` / `MSSQL_DATABASE` / `MSSQL_USER` / `MSSQL_PASSWORD` 后（驱动默认使用微软官方 `mssql-python`，内置 ODBC 18 无需系统级安装），建议先运行只读探查，确认零报错后再切换 `SYNC_SOURCE_MODE=mssql`：
+
+```bash
+# 1. 离线校验连接配置解析结果（密码自动脱敏）
+uv run python -B -m playbook_search.mssql_probe --config-only
+
+# 2. 内网实时只读探查：测连接、校验 dbo.Document 13 列 Schema、全表清洗干跑 + 临时目录两轮 Git 幂等性校验
+uv run python -B -m playbook_search.mssql_probe --check-idempotent
+
+# 3. 切到实时 SQL Server 执行正式同步（也可直接改 .env.dev 中 SYNC_SOURCE_MODE=mssql）
+uv run python -B -m playbook_search.sync_once --source mssql
 ```
 
 ## 生产环境部署（Azure 内网 Linux VM）
@@ -87,6 +116,9 @@ docker exec playbook-sync-worker python -B -m playbook_search.sync_once
 ```bash
 uv run python -B -m unittest discover -s tests -p 'test_*.py' -v
 uv run python -B tools/os_local.py status
+
+# 运行 OpenSearch 3.10.1 金标集评测与参数/同义词消融，产出管理层评估报告
+uv run python -B tools/evaluate_opensearch.py
 ```
 
 ## 目录结构
@@ -97,8 +129,11 @@ uv run python -B tools/os_local.py status
 | `infra/opensearch/`、`infra/api/` | OpenSearch 3.10.1 分词镜像与 API/Sync 服务镜像 `Dockerfile` |
 | `compose.yaml`、`compose.prod.yaml` | 开发与 Azure 生产容器编排文件 |
 | `tools/os_local.py` | 本地 OpenSearch 状态查看、索引/别名初始化与分词高亮自检工具 |
+| `tools/evaluate_opensearch.py` | OpenSearch 3.10.1 金标集评测、MSM 标定与同义词消融报告生成工具 |
+| `tools/local_portal.py`、`tools/portal_ui/` | 仅限本地开发演示的 Playbook 风格搜索测试门户（不打入生产镜像） |
 | `config/synonyms.json` | 经审批的中英文业务同义词规则 |
 | `data/playbook-sampledata.sql` | 本地 130 篇静态只读样本源 |
 | `evaluation/golden_v1.json`、`fixtures/expected_access.json` | 32 题金标集与代表身份 `allowDocumentIds` 测试基准 |
 | `tests/` | Git-Diff 同步与 Search Web API 单元测试 |
-| `docs/OPENSEARCH_3_10_MVP_PROPOSAL.md` | 架构方案与上下游联调契约文档 |
+| `docs/OPENSEARCH_3_10_MVP_PROPOSAL.md` | 架构方案与内部决策文档 |
+| `docs/SEARCH_API_INTEGRATION_GUIDE.md` | 面向门户后端（C#/.NET）的 Search Web API 联调对接手册 |

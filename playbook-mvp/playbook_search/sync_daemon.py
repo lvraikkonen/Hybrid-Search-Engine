@@ -79,15 +79,15 @@ class CronSchedule:
 
 
 def _run_scheduled_cycle(settings: Settings) -> None:
-    source = build_source(settings)
-    os_client = OpenSearchClient(
-        settings.opensearch_url,
-        user=settings.opensearch_user,
-        password=settings.opensearch_password,
-        ca_cert=settings.opensearch_ca_cert,
-        verify_tls=settings.opensearch_verify_tls,
-    )
     try:
+        source = build_source(settings)
+        os_client = OpenSearchClient(
+            settings.opensearch_url,
+            user=settings.opensearch_user,
+            password=settings.opensearch_password,
+            ca_cert=settings.opensearch_ca_cert,
+            verify_tls=settings.opensearch_verify_tls,
+        )
         report = run_sync(settings, source, os_client, full_reconcile=False)
         logger.info("Scheduled sync finished: %s", json.dumps(report.to_dict(), ensure_ascii=False))
     except SyncAlreadyRunningError as exc:

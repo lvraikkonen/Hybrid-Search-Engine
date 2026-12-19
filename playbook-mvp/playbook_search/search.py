@@ -5,12 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import html
+import logging
 import re
 from typing import Any
 
 from .config import Settings
 from .opensearch import OpenSearchClient, OpenSearchError, OpenSearchTimeoutError, OpenSearchUnavailableError
 from .sync import count_expected_active_docs, load_sync_state
+
+
+logger = logging.getLogger(__name__)
 
 
 MAX_ALLOW_DOC_IDS = 65536
@@ -342,7 +346,8 @@ def execute_search(
     except OpenSearchUnavailableError as exc:
         raise SearchAPIError(503, "upstream_unavailable", "Search engine unavailable") from exc
     except OpenSearchError as exc:
-        raise SearchAPIError(503, "upstream_unavailable", f"Search engine error: {exc}") from exc
+        logger.warning("OpenSearch error for requestId=%s: %s", request_id, exc)
+        raise SearchAPIError(503, "upstream_unavailable", "Search engine unavailable") from exc
 
     if not isinstance(os_resp, dict):
         raise SearchAPIError(503, "upstream_unavailable", "Unexpected search engine response")

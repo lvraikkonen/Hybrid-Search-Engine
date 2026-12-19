@@ -1,6 +1,53 @@
 # Playbook MVP 验证台账
 
-日期：2026-09-29。当前阶段：**S0–S6本地MVP已完成**。下方保留各阶段当时的记录并追加S6实测；用户批准的V1金标已冻结并达90%目标，三组同义词未变。原包reports保留原样；主业务快照未更新，变更验证使用隔离合成数据。生产接入仍未完成。
+> **当前实现已迁移（2026-12-14，commit `c115248`）**：项目已从旧 Elasticsearch 9.5.4 + 逐用户 DLS + `api.py` 门户方案迁移到 **OpenSearch 3.10.1 + 内网 S2S Search Web API（`allowDocumentIds[]`）+ Git-Diff 增量同步**。当前有效方案、接口契约、信任边界与残余风险见 [docs/OPENSEARCH_3_10_MVP_PROPOSAL.md](docs/OPENSEARCH_3_10_MVP_PROPOSAL.md)（重点 §2、§3、§5、§9）。
+>
+> **旧实现已退役**：本文件下方 S0–S6 各阶段记录及 `reports/S0_*`–`S6_*` 仅作为历史证据保留，对应的旧实现（`api.py`、`mock_auth.py`、逐用户 ES 身份/DLS、旧测试与旧入口）已在迁移提交中移除，不再作为当前实现或新阶段验收依据。S3/S4 中与 DLS、逐用户 ES 身份相关的验收项已按方案 §9 被取代，而不是未通过项。
+>
+> **OpenSearch 迁移当前状态（2026-12-19 阶段更新）**：已完成 **P0-1**（Search Web API 升级至 FastAPI + Uvicorn + OpenAPI 3.1 + 上游对接手册）、**P0-2**（SQL Server `server+user+pwd` 驱动层 + 只读探查 CLI）与 **P1-1**（OpenSearch 3.10.1 金标集实测评测与管理层报告），全量 **35 项单元测试通过**。实测 OpenSearch 3.10.1 在 5 类权限身份下 Hit@5 全部 ≥ 92.3%（≥ 90% 目标达标）、越权泄露 = 0、API P95 = 41.8 ms。因当前处于公司内网外，真实 SQL Server 连通与 Linux Docker 镜像构建仍列为未验证项；同步删除安全阀（遗留 P0）作为下一阶段最高优先项。
+
+## OpenSearch 3.10.1 迁移（当前实现）
+
+### 已完成
+
+- 新增 `playbook_search/`：配置、OpenSearch 客户端、文档清洗转换、SQL dump / SQL Server 双源、Git-Diff 同步引擎、Cron 守护进程、FastAPI + Uvicorn Search Web API（`POST /api/v1/search`、`GET /healthz`）及 SQL Server 只读探查 CLI（`mssql_probe.py`）。
+- 新增 `docs/SEARCH_API_INTEGRATION_GUIDE.md`（面向 C#/.NET 门户后端的精简接口对接手册与 OpenAPI 规范说明）。
+- 新增 `tools/os_local.py`、`tools/local_portal.py`、`tools/portal_ui/`（本地开发演示门户，未纳入生产镜像）。
+- 新增 `tests/test_opensearch_api.py`、`tests/test_opensearch_sync.py`、`tests/test_local_portal.py`、`tests/test_mssql_source.py`、`tests/test_evaluate_opensearch.py`。
+- 新增 `tools/evaluate_opensearch.py` 及实测报告 `reports/OPENSEARCH_V1_EVALUATION.json`、`reports/OPENSEARCH_V1_EVALUATION_REPORT.md`。
+
+### 阶段记录：P1-1 OpenSearch 3.10.1 金标集评测与参数/同义词核验（2026-12-19）
+
+- **运行命令**：`uv run python -B tools/evaluate_opensearch.py`（基于本地真实 OpenSearch `3.10.1` / Lucene `10.6.0` 容器、`playbook-docs-v1` 130 篇文档、冻结版 `evaluation/golden_v1.json`，3 轮测量 + 每身份 5 次预热 + `request_cache=false`）。
+- **核心实测结果（默认 `minimum_should_match = "2<50%"`）**：
+  - **相关性（5 类身份全部 ≥ 90% 达标）**：`pb_msft_01` / `pb_21v_01` / `pb_partner_both_01` Hit@5 = **93.8%**（Hit@1 = 62.5%、MRR@5 = 0.759、NDCG@5 = 0.804）；`pb_partner_nce_01` Hit@5 = **96.3%**（MRR@5 = 0.816）；`pb_partner_ospa_01` Hit@5 = **92.3%**（MRR@5 = 0.827）。
+  - **权限隔离**：跨 5 身份全量检索越权泄露 = **0**；`allowDocumentIds: []` 空权限短路违规 = **0**。
+  - **性能（480 次测量，近邻秩分位）**：OpenSearch `took` P50 = **8.0 ms** / P95 = **18.0 ms**；FastAPI 端到端 P50 = **26.1 ms** / P95 = **41.8 ms**（优于旧 S6 ES API 的 48.2 / 59.9 ms）。
+  - **`minimum_should_match` 标定发现**：原方案预估的 `70%`（Hit@5 = 81.2%）、`3<60%`（84.4%）、`2<75%`（68.8%）均未达 90% 门槛；仅 `1`（Hit@1 = 71.9%、Hit@5 = 96.9%、最低身份 96.3%、MRR@5 = 0.831，无答案返回率 100%）与当前默认 `2<50%`（最低身份 92.3%，将纯库外中文题 `NA01` 拦截至 0 条，无答案返回率 66.7%）两档全面达标。
+  - **同义词受控 A/B 消融**：开启 3 组同义词使全量金标 Hit@5 由 90.6% 提升至 **93.8%**（`Q29` 从未进 Top-5 升至第 3、`Q19` 从第 4 升至第 1、`预留实例` 跨词召回从 9 篇增至 15 篇并把 `#47` 拉进 Top-5）；同时记录了 `synonym_graph` 多词展开对 3 道题（`Q13`/`Q20`/`Q30`）产生 Rank 1→2 微移的权衡。
+- **离线单测**：新增 `tests/test_evaluate_opensearch.py`（4 项），全量单测 `35/35` 通过。
+- **未验证项**：评测基于 130 篇本地静态样本与单机容器（未含并发压测与 Azure 内网跨机房 RTT）；真实开发/生产 SQL Server 接入后需用最新快照复跑一次评测。
+
+### 阶段记录：P0-1 与 P0-2 及 Review 修复（2026-12-19）
+
+- **驱动决策变更（取代 2026-12-17 的 `pymssql` 计划）**：实查确认 `pymssql` 标准预编译 wheel 打包的 FreeTDS 不含 OpenSSL/TLS 支持，无法直连 Azure SQL 强制 `Encrypt=yes`；因此正式选用微软官方 **`mssql-python`**（内置预编译 ODBC 18 二进制，支持 macOS Intel/ARM 与 Linux 原生 TLS，无需手工配置微软 apt 源），并保留 `MSSQL_DRIVER=pyodbc` 可选回退。`pyproject.toml` 在 `[tool.uv]` 固定 `constraint-dependencies = ["cryptography<49"]` 以保留 macOS `x86_64/universal2` 预编译轮子，并将仅测试使用的 `httpx` 移入 `[dependency-groups] dev`。
+- **已验证项（离线）**：
+  - `uv lock --check --offline` 通过；
+  - `uv run python -B -m py_compile playbook_search/*.py tools/local_portal.py tools/os_local.py` 通过；
+  - `uv run python -B -m unittest discover -s tests -p 'test_*.py' -v` → **31 项通过**（覆盖 FastAPI 401/非 ASCII Key/400/413/404/405/500/OpenAPI 开关、503 内部错误脱敏、结构化 MSSQL 变量覆写连接串去重与 `repr=False`、Fake DB-API 游标抓取与缺列校验、守护进程异常隔离）；
+  - `uv run python -B -m playbook_search.mssql_probe --source sql-dump --check-idempotent` 通过（130 篇零报错、零告警、`round2_committed: false`）。
+- **未验证项（待进入公司内网与容器环境后补验）**：
+  - 真实开发/生产 SQL Server 网络连通与两轮 `sync_once --source mssql` 同步落地证据（当前 `.env.dev` 仍为 `sql-dump`，`.local/doc-mirror/.sync_state.json` 仍为 2026-12-15 的 130 篇样本快照；待回公司内网实测后将脱敏同步报告摘要记入本台账）；
+  - 含 `;`/`}`/首尾空格密码走 `{}` 转义后的真实 SQL Server 登录、命名实例、IPv6、`MSSQL_DRIVER=pyodbc` 兜底路径；
+  - `infra/api/Dockerfile` 新增 `libltdl7`/`libkrb5-3`/`libgssapi-krb5-2` 后的 Linux 容器镜像构建与运行实测；
+  - 安全提醒：`ApplicationIntent=ReadOnly` 仅是连接意图，生产只读防线必须依赖数据库侧仅授予同步账号 `db_datareader`（或 `dbo.Document` 单表 `SELECT`）。
+
+### 审核发现与待办（下一阶段入口）
+
+- **P0（下一阶段最高优先级）**：同步删除安全阀缺失——`run_sync` 需补齐源端空快照/大规模骤降比例拦截与显式批准机制（对齐 `AGENTS.md`）；内网环境接通真实开发/生产 SQL Server 并留存两轮脱敏同步证据。
+- **P1**：Bootstrap 孤儿文档清理；生产 TLS/Security overlay 实测与 Docker 镜像构建验收；真实 SQL Server 接入后复跑 `evaluate_opensearch.py` 并按业务偏好确认 `SEARCH_MIN_SHOULD_MATCH`（`2<50%` vs `1`）。
+- **P2**：`both` 语言模式高亮片段改按命中质量/score 而非 `<mark>` 计数选择；本地演示门户仅限回环与权限 oracle 使用边界复核。
+- 旧 S0–S6 实现及其历史记录不因本轮迁移重写；新的验证结果应在本节追加，而不是修改旧阶段结论。
 
 ## S0：实际修改了什么
 
