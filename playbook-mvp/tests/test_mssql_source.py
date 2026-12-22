@@ -97,11 +97,19 @@ class MssqlLayerTests(unittest.TestCase):
         self.assertIn("Encrypt=yes", out)
         self.assertIn("TrustServerCertificate=no", out)
         self.assertIn("ApplicationIntent=ReadOnly", out)
+        self.assertNotIn("Connection Timeout", out)
         self.assertNotIn("Persist Security Info", out)
         self.assertNotIn("MultipleActiveResultSets", out)
 
+        # Validate generated string against official mssql-python's own parser
+        from mssql_python.connection_string_parser import _ConnectionStringParser
+
+        parsed_by_driver = _ConnectionStringParser()._parse(out)
+        self.assertTrue(any(k.lower() == "database" and v == "PlaybookDb" for k, v in parsed_by_driver.items()))
+
         pyodbc_out = cfg.to_pyodbc_conn_str()
         self.assertTrue(pyodbc_out.startswith("DRIVER={ODBC Driver 18 for SQL Server};"))
+        self.assertIn("Connection Timeout=45", pyodbc_out)
 
     def test_structured_env_vars_and_conn_str_override_precedence(self) -> None:
         # 1. Pure structured env vars

@@ -249,7 +249,7 @@ class MssqlConnectionConfig:
             return self.server
         return f"{self.server},{self.port}"
 
-    def _base_pairs(self) -> list[tuple[str, str]]:
+    def _base_pairs(self, *, include_conn_timeout: bool = False) -> list[tuple[str, str]]:
         pairs: list[tuple[str, str]] = [
             ("SERVER", self.server_spec),
             ("DATABASE", self.database),
@@ -257,20 +257,22 @@ class MssqlConnectionConfig:
             ("PWD", self.password),
             ("Encrypt", "yes" if self.encrypt else "no"),
             ("TrustServerCertificate", "yes" if self.trust_server_certificate else "no"),
-            ("Connection Timeout", str(self.timeout_seconds)),
         ]
+        if include_conn_timeout:
+            pairs.append(("Connection Timeout", str(self.timeout_seconds)))
         if self.readonly:
             pairs.append(("ApplicationIntent", "ReadOnly"))
         pairs.extend(self.extra_params)
         return pairs
 
     def to_mssql_python_conn_str(self) -> str:
-        return ";".join(f"{k}={_escape_odbc_value(v)}" for k, v in self._base_pairs())
+        # mssql-python accepts login timeout via connect(..., timeout=...) kwarg, not as a conn-str keyword.
+        return ";".join(f"{k}={_escape_odbc_value(v)}" for k, v in self._base_pairs(include_conn_timeout=False))
 
     def to_pyodbc_conn_str(self) -> str:
         driver_val = self.odbc_driver.strip().strip("{}")
         pairs = [("DRIVER", "{" + driver_val + "}")] + [
-            (k, _escape_odbc_value(v)) for k, v in self._base_pairs()
+            (k, _escape_odbc_value(v)) for k, v in self._base_pairs(include_conn_timeout=True)
         ]
         return ";".join(f"{k}={v}" for k, v in pairs)
 
