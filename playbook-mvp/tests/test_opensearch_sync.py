@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,7 @@ if str(ROOT) not in sys.path:
 from playbook_search.config import Settings
 from playbook_search.opensearch import BulkAction, inspect_bulk_response
 from playbook_search.sources import InMemorySource, SqlDumpSource
+from playbook_search import sync as sync_mod
 from playbook_search.sync import (
     SyncAlreadyRunningError,
     SyncExecutionError,
@@ -306,6 +308,35 @@ class SyncEngineTests(unittest.TestCase):
             with acquire_sync_lock(settings.sync_lock_path):
                 with self.assertRaises(SyncAlreadyRunningError):
                     run_sync(settings, InMemorySource([_make_row(101)]), os_client)
+
+    def test_windows_msvcrt_lock_fallback(self) -> None:
+        calls: list[tuple[int, int]] = []
+
+        class _FakeMsvcrt:
+            LK_NBLCK = 2
+            LK_UNLCK = 0
+
+            def __init__(self, *, fail_lock: bool = False) -> None:
+                self.fail_lock = fail_lock
+
+            def locking(self, fd: int, mode: int, nbytes: int) -> None:
+                calls.append((mode, nbytes))
+                if mode == self.LK_NBLCK and self.fail_lock:
+                    raise PermissionError("locked by another process")
+
+        with tempfile.TemporaryDirectory(prefix="pb-win-lock-") as tmp:
+            lock_path = Path(tmp) / ".sync.lock"
+            with mock.patch.object(sync_mod, "fcntl", None), mock.patch.object(sync_mod, "msvcrt", _FakeMsvcrt()):
+                with acquire_sync_lock(lock_path):
+                    self.assertTrue(lock_path.exists())
+            self.assertEqual(calls, [(2, 1), (0, 1)])
+
+            with mock.patch.object(sync_mod, "fcntl", None), mock.patch.object(
+                sync_mod, "msvcrt", _FakeMsvcrt(fail_lock=True)
+            ):
+                with self.assertRaises(SyncAlreadyRunningError):
+                    with acquire_sync_lock(lock_path):
+                        pass
 
     def test_full_reconcile_blue_green_alias_swap_and_failure_isolation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pb-sync-bg-") as tmp:

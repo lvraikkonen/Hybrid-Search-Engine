@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
-import fcntl
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -15,6 +14,16 @@ import secrets
 import subprocess
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 from .config import Settings
 from .opensearch import BulkAction, OpenSearchClient
@@ -79,30 +88,65 @@ class SyncReport:
         }
 
 
-def _now_iso(tz_name: str) -> str:
+def _resolve_timezone(tz_name: str):
     try:
-        tz = ZoneInfo(tz_name)
+        return ZoneInfo(tz_name)
     except Exception:  # noqa: BLE001
-        tz = timezone.utc
-    return datetime.now(tz).isoformat(timespec="seconds")
+        if tz_name.strip().lower() in ("asia/shanghai", "asia/chongqing", "asia/beijing"):
+            return timezone(timedelta(hours=8))
+        return timezone.utc
 
 
-@contextmanager
-def acquire_sync_lock(lock_path: Path) -> Iterator[None]:
-    """Exclusive non-blocking POSIX lock shared by nightly daemon and manual sync_once (§5.3)."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
+def _now_iso(tz_name: str) -> str:
+    return datetime.now(_resolve_timezone(tz_name)).isoformat(timespec="seconds")
+
+
+def _acquire_fd_lock(fd: int, lock_path: Path) -> None:
+    if fcntl is not None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as err:
             raise SyncAlreadyRunningError(f"sync already running (lock held: {lock_path})") from err
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return
+
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as err:
+            raise SyncAlreadyRunningError(f"sync already running (lock held: {lock_path})") from err
+        return
+
+    raise RuntimeError("No supported file-locking backend (neither fcntl nor msvcrt available)")
+
+
+def _release_fd_lock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def acquire_sync_lock(lock_path: Path) -> Iterator[None]:
+    """Exclusive non-blocking file lock (fcntl on POSIX, msvcrt on Windows) (§5.3)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        _acquire_fd_lock(fd, lock_path)
+        locked = True
+        pid_bytes = f"{os.getpid()}\n".encode("ascii")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, pid_bytes)
+        os.ftruncate(fd, len(pid_bytes))
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                _release_fd_lock(fd)
         finally:
             os.close(fd)
 
@@ -114,18 +158,21 @@ def _git_env() -> dict[str, str]:
     env.setdefault("GIT_COMMITTER_NAME", "playbook-sync")
     env.setdefault("GIT_COMMITTER_EMAIL", "playbook-sync@localhost")
     # Ensure git outputs raw UTF-8 paths without octal quoting.
-    env["LC_ALL"] = "C.UTF-8" if os.name != "nt" else env.get("LC_ALL", "")
+    if os.name != "nt":
+        env["LC_ALL"] = "C.UTF-8"
     return env
 
 
 def _run_git(mirror_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-c", "core.quotepath=false", *args]
+    cmd = ["git", "-c", "core.quotepath=false", "-c", "core.autocrlf=false", *args]
     proc = subprocess.run(
         cmd,
         cwd=str(mirror_dir),
         env=_git_env(),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if check and proc.returncode != 0:
@@ -141,7 +188,8 @@ def ensure_git_mirror(mirror_dir: Path) -> Path:
     gitignore = mirror_dir / ".gitignore"
     desired_ignore = ".sync_state.json\n.sync_state.json.tmp*\n.sync.lock\n"
     if not gitignore.exists() or gitignore.read_text(encoding="utf-8") != desired_ignore:
-        gitignore.write_text(desired_ignore, encoding="utf-8")
+        with open(gitignore, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(desired_ignore)
 
     if not (mirror_dir / ".git").exists():
         _run_git(mirror_dir, "init")
@@ -167,12 +215,13 @@ def write_snapshot_to_mirror(
             raise ValueError(f"Duplicate Document.Id detected during snapshot normalization: {doc_id}")
         normalized_by_id[doc_id] = norm
 
-    # Write deterministic JSON files (only touch disk when bytes differ).
+    # Write deterministic LF-only JSON files (only touch disk when bytes differ).
     for doc_id in sorted(normalized_by_id):
         target = docs_dir / f"{doc_id}.json"
         content = serialize_snapshot_json(normalized_by_id[doc_id])
-        if not target.exists() or target.read_text(encoding="utf-8") != content:
-            target.write_text(content, encoding="utf-8")
+        content_bytes = content.encode("utf-8")
+        if not target.exists() or target.read_bytes() != content_bytes:
+            target.write_bytes(content_bytes)
 
     # Delete files for rows physically deleted from SQL Server.
     existing_ids = set(normalized_by_id)
@@ -212,7 +261,7 @@ def save_sync_state_atomic(state_path: Path, state: dict[str, Any]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
     payload = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(payload)
         fh.flush()
         os.fsync(fh.fileno())

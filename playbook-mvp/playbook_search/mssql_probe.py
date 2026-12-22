@@ -194,6 +194,12 @@ def verify_idempotent_git_snapshot(rows: list[dict[str, Any]], *, tz_name: str =
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
     parser = argparse.ArgumentParser(
         description="Read-only SQL Server connection, schema, and dry-run transform probe."
     )

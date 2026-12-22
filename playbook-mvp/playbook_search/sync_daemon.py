@@ -8,12 +8,11 @@ import logging
 import os
 import signal
 import threading
-from zoneinfo import ZoneInfo
 
 from .config import Settings
 from .opensearch import OpenSearchClient
 from .sources import build_source
-from .sync import SyncAlreadyRunningError, SyncExecutionError, run_sync
+from .sync import SyncAlreadyRunningError, SyncExecutionError, _resolve_timezone, run_sync
 
 
 logger = logging.getLogger(__name__)
@@ -105,7 +104,7 @@ def main() -> int:
     )
     settings = Settings.from_env()
     schedule = CronSchedule(settings.sync_cron_schedule)
-    tz = ZoneInfo(settings.sync_timezone)
+    tz = _resolve_timezone(settings.sync_timezone)
     stop_event = threading.Event()
 
     def _handle_stop(signum: int, _frame: object) -> None:

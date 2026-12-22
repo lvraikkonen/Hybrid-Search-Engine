@@ -6,7 +6,7 @@ Playbook 知识库内网检索服务：基于 **OpenSearch `3.10.1` + `analysis-
 
 ## 运行要求
 
-- macOS 或 Linux（同步排他锁使用 POSIX `fcntl.flock`）
+- macOS、Linux 或 Windows（同步排他锁在 POSIX 使用 `fcntl.flock`，在 Windows 使用 `msvcrt.locking`）
 - `uv` + `.python-version` 固定的 Python 3.12（依赖由 `pyproject.toml` / `uv.lock` 管理）
 - Docker 与 Docker Compose v2
 - `git`（用于本地确定性文档镜像仓与增量 Diff）
