@@ -1,13 +1,11 @@
-"""Document data sources for nightly sync: local SQL dump and production Azure SQL Server."""
+"""Document data sources for nightly sync: SQL Server (`dbo.Document`) and test helpers."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .config import Settings
 from .mssql import MssqlConnectionConfig, MssqlConnectionError, connect_mssql
-from .sql_parser import decode_sql, parse_document_inserts
 
 
 MSSQL_SELECT_SQL = (
@@ -51,21 +49,6 @@ def _validate_and_sort_rows(rows: list[dict[str, Any]], *, source_label: str) ->
             raise ValueError(f"Duplicate Document.Id in {source_label}: {doc_id}")
         seen.add(doc_id)
     return sorted(rows, key=lambda r: r["Id"])
-
-
-class SqlDumpSource:
-    """Read-only static SQL INSERT parser for local development snapshots."""
-
-    def __init__(self, sql_dump_path: Path) -> None:
-        self.sql_dump_path = Path(sql_dump_path)
-
-    def fetch_documents(self) -> list[dict[str, Any]]:
-        if not self.sql_dump_path.exists():
-            raise FileNotFoundError(f"SQL dump not found: {self.sql_dump_path}")
-        raw = self.sql_dump_path.read_bytes()
-        decoded, _ = decode_sql(raw)
-        docs = parse_document_inserts(decoded)
-        return _validate_and_sort_rows(docs, source_label="SQL dump")
 
 
 class MssqlSource:
@@ -134,11 +117,8 @@ def build_source(
     settings: Settings,
     *,
     source_mode: str | None = None,
-    sql_dump_path: Path | None = None,
 ) -> DocumentSource:
     mode = (source_mode or settings.sync_source_mode).strip().lower()
-    if mode in ("sql-dump", "sql_dump", "sqldump"):
-        return SqlDumpSource(sql_dump_path or settings.local_sql_dump_path)
     if mode == "mssql":
         return MssqlSource(MssqlConnectionConfig.from_settings(settings))
-    raise ValueError(f"Unsupported SYNC_SOURCE_MODE: {mode!r} (expected 'sql-dump' or 'mssql')")
+    raise ValueError(f"Unsupported SYNC_SOURCE_MODE: {mode!r} (only 'mssql' is supported)")

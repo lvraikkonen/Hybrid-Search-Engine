@@ -12,9 +12,6 @@ Usage:
 
     # 3. Live probe + 2-round isolated Git snapshot idempotency check:
     uv run python -B -m playbook_search.mssql_probe --check-idempotent
-
-    # 4. Dry-run the same audit report against local SQL dump offline:
-    uv run python -B -m playbook_search.mssql_probe --source sql-dump
 """
 
 from __future__ import annotations
@@ -37,7 +34,7 @@ from .mssql import (
     connect_mssql,
     resolve_driver_name,
 )
-from .sources import MSSQL_COLUMNS, MssqlSource, SqlDumpSource
+from .sources import MSSQL_COLUMNS, MssqlSource
 from .sync import write_snapshot_to_mirror
 from .transform import build_opensearch_document, normalize_source_row
 
@@ -204,12 +201,6 @@ def main(argv: list[str] | None = None) -> int:
         description="Read-only SQL Server connection, schema, and dry-run transform probe."
     )
     parser.add_argument(
-        "--source",
-        choices=("mssql", "sql-dump"),
-        default="mssql",
-        help="Data source to probe (default: mssql; use sql-dump to run offline audit).",
-    )
-    parser.add_argument(
         "--config-only",
         action="store_true",
         help="Validate and print redacted SQL Server configuration without connecting.",
@@ -219,30 +210,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also verify 2-round Git snapshot idempotency inside a temporary directory.",
     )
-    parser.add_argument(
-        "--sql-dump",
-        type=Path,
-        default=None,
-        help="Override LOCAL_SQL_DUMP_PATH when --source=sql-dump.",
-    )
     args = parser.parse_args(argv)
 
     settings = Settings.from_env()
-
-    if args.source == "sql-dump":
-        dump_path = args.sql_dump or settings.local_sql_dump_path
-        rows = SqlDumpSource(dump_path).fetch_documents()
-        audit = audit_document_rows(rows)
-        report: dict[str, Any] = {
-            "status": "ok" if audit["transform_errors_count"] == 0 else "failed",
-            "source": "sql-dump",
-            "sql_dump_path": str(dump_path),
-            "audit": audit,
-        }
-        if args.check_idempotent:
-            report["idempotent_git_check"] = verify_idempotent_git_snapshot(rows, tz_name=settings.sync_timezone)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report["status"] == "ok" else 1
 
     try:
         config = MssqlConnectionConfig.from_settings(settings)

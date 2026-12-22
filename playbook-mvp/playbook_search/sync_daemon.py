@@ -12,7 +12,13 @@ import threading
 from .config import Settings
 from .opensearch import OpenSearchClient
 from .sources import build_source
-from .sync import SyncAlreadyRunningError, SyncExecutionError, _resolve_timezone, run_sync
+from .sync import (
+    SyncAlreadyRunningError,
+    SyncExecutionError,
+    SyncSafetyBlockedError,
+    _resolve_timezone,
+    run_sync,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -91,6 +97,13 @@ def _run_scheduled_cycle(settings: Settings) -> None:
         logger.info("Scheduled sync finished: %s", json.dumps(report.to_dict(), ensure_ascii=False))
     except SyncAlreadyRunningError as exc:
         logger.info("%s", exc)
+    except SyncSafetyBlockedError as exc:
+        logger.error(
+            "Scheduled sync BLOCKED by safety valve (reason=%s, manual approval required): %s | details=%s",
+            exc.reason,
+            exc,
+            json.dumps(exc.details, ensure_ascii=False),
+        )
     except SyncExecutionError as exc:
         logger.error("Scheduled sync failed (cursor preserved): %s | sample_failures=%s", exc, exc.failures[:5])
     except Exception:  # noqa: BLE001

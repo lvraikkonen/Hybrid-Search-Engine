@@ -10,7 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENV_DEV = ROOT / ".env.dev"
 DEFAULT_SYNONYMS_PATH = ROOT / "config/synonyms.json"
-DEFAULT_SQL_DUMP_PATH = ROOT / "data/playbook-sampledata.sql"
 
 DEFAULT_INDEX_NAME = "playbook-docs-v1"
 DEFAULT_READ_ALIAS = "playbook-docs-read"
@@ -65,6 +64,18 @@ def _parse_optional_int(raw: str | None, *, name: str, min_value: int | None = N
     return value
 
 
+def _parse_float(raw: str | None, default: float, *, name: str, min_value: float = 0.0, max_value: float = 1.0) -> float:
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as err:
+        raise ValueError(f"Environment variable {name} must be a float, got {raw!r}") from err
+    if not (min_value <= value <= max_value):
+        raise ValueError(f"Environment variable {name} must be between {min_value} and {max_value}, got {value}")
+    return value
+
+
 def _parse_api_keys(raw: str) -> tuple[str, ...]:
     """Support comma-separated API keys for zero-downtime key rotation."""
     return tuple(k.strip() for k in raw.split(",") if k.strip())
@@ -96,7 +107,6 @@ class Settings:
     sync_state_path: Path
     sync_lock_path: Path
     sync_source_mode: str
-    local_sql_dump_path: Path
     mssql_conn_str: str
     mssql_driver: str
     mssql_server: str
@@ -110,6 +120,9 @@ class Settings:
     mssql_readonly: bool
     sync_cron_schedule: str
     sync_timezone: str
+    sync_max_drop_ratio: float
+    sync_min_drop_count: int
+    sync_allow_physical_deletes: bool
 
     @classmethod
     def from_env(
@@ -161,11 +174,6 @@ class Settings:
         if not sync_lock_path.is_absolute():
             sync_lock_path = (ROOT / sync_lock_path).resolve()
 
-        sql_dump_raw = get("LOCAL_SQL_DUMP_PATH", str(DEFAULT_SQL_DUMP_PATH))
-        sql_dump_path = Path(sql_dump_raw)
-        if not sql_dump_path.is_absolute():
-            sql_dump_path = (ROOT / sql_dump_path).resolve()
-
         synonyms_raw = get("SYNONYMS_PATH", str(DEFAULT_SYNONYMS_PATH))
         synonyms_path = Path(synonyms_raw)
         if not synonyms_path.is_absolute():
@@ -198,8 +206,7 @@ class Settings:
             doc_mirror_dir=doc_mirror_dir,
             sync_state_path=sync_state_path,
             sync_lock_path=sync_lock_path,
-            sync_source_mode=get("SYNC_SOURCE_MODE", "sql-dump").lower(),
-            local_sql_dump_path=sql_dump_path,
+            sync_source_mode=get("SYNC_SOURCE_MODE", "mssql").lower(),
             mssql_conn_str=get("MSSQL_CONN_STR", ""),
             mssql_driver=get("MSSQL_DRIVER", "auto").strip().lower(),
             mssql_server=get("MSSQL_SERVER", ""),
@@ -217,4 +224,18 @@ class Settings:
             mssql_readonly=_parse_bool(get("MSSQL_READONLY", ""), True),
             sync_cron_schedule=get("SYNC_CRON_SCHEDULE", "0 2 * * *"),
             sync_timezone=get("SYNC_TIMEZONE", "Asia/Shanghai"),
+            sync_max_drop_ratio=_parse_float(
+                get("SYNC_MAX_DROP_RATIO", ""),
+                0.20,
+                name="SYNC_MAX_DROP_RATIO",
+                min_value=0.0,
+                max_value=1.0,
+            ),
+            sync_min_drop_count=_parse_optional_int(
+                get("SYNC_MIN_DROP_COUNT", ""),
+                name="SYNC_MIN_DROP_COUNT",
+                min_value=1,
+            )
+            or 3,
+            sync_allow_physical_deletes=_parse_bool(get("SYNC_ALLOW_PHYSICAL_DELETES", ""), False),
         )

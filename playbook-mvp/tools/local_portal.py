@@ -40,8 +40,6 @@ if str(ROOT) not in sys.path:
 
 from playbook_search.config import Settings
 from playbook_search.server import create_embedded_server as create_search_api_server
-from playbook_search.sources import SqlDumpSource
-from playbook_search.transform import normalize_source_row
 
 
 logger = logging.getLogger(__name__)
@@ -300,13 +298,10 @@ def render_safe_document_html(raw: str | None) -> str:
 
 
 class LocalDocumentStore:
-    """Read-only local document viewer backing store (mirror dir with SQL dump fallback)."""
+    """Read-only local document viewer backing store backed by synced Git mirror files."""
 
-    def __init__(self, mirror_dir: Path, sql_dump_path: Path) -> None:
+    def __init__(self, mirror_dir: Path) -> None:
         self.mirror_dir = mirror_dir
-        self.sql_dump_path = sql_dump_path
-        self._sql_cache: dict[int, dict[str, Any]] | None = None
-        self._lock = threading.Lock()
 
     def get_document(self, doc_id: int) -> dict[str, Any] | None:
         mirror_file = self.mirror_dir / "docs" / f"{doc_id}.json"
@@ -317,16 +312,7 @@ class LocalDocumentStore:
                     return data
             except (OSError, json.JSONDecodeError):
                 pass
-
-        with self._lock:
-            if self._sql_cache is None:
-                self._sql_cache = {}
-                if self.sql_dump_path.exists():
-                    rows = SqlDumpSource(self.sql_dump_path).fetch_documents()
-                    for row in rows:
-                        norm = normalize_source_row(row)
-                        self._sql_cache[norm["id"]] = norm
-            return self._sql_cache.get(doc_id)
+        return None
 
 
 def call_upstream_json(
@@ -641,7 +627,7 @@ def create_portal_server(
     api_url = (search_api_url or _default_api_url(cfg)).rstrip("/")
     profiles = load_portal_profiles()
     golden = load_golden_samples()
-    doc_store = LocalDocumentStore(cfg.doc_mirror_dir, cfg.local_sql_dump_path)
+    doc_store = LocalDocumentStore(cfg.doc_mirror_dir)
     return LocalPortalHTTPServer(
         (host, port),
         settings=cfg,

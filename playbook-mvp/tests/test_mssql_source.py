@@ -21,8 +21,8 @@ from playbook_search.mssql import (
     resolve_driver_name,
     split_server_and_port,
 )
-from playbook_search.mssql_probe import audit_document_rows, probe_mssql_metadata
-from playbook_search.sources import MSSQL_COLUMNS, MssqlSource, SqlDumpSource, build_source
+from playbook_search.mssql_probe import audit_document_rows, probe_mssql_metadata, verify_idempotent_git_snapshot
+from playbook_search.sources import MSSQL_COLUMNS, MssqlSource, build_source
 
 
 class FakeCursor:
@@ -315,7 +315,7 @@ class MssqlLayerTests(unittest.TestCase):
         self.assertNotIn("SecretPassword!", str(ctx.exception))
         self.assertTrue(err_conn.closed)
 
-    def test_probe_metadata_and_local_dump_dry_run_audit(self) -> None:
+    def test_probe_metadata_dry_run_audit_and_sql_dump_rejected(self) -> None:
         cfg = MssqlConnectionConfig(
             server="sql.internal",
             port=1433,
@@ -338,13 +338,54 @@ class MssqlLayerTests(unittest.TestCase):
         self.assertEqual(meta["columns_found_count"], len(MSSQL_COLUMNS))
         self.assertTrue(conn.closed)
 
-        # Audit real 130-doc local SQL dump offline
-        dump_rows = SqlDumpSource(ROOT / "data/playbook-sampledata.sql").fetch_documents()
-        audit = audit_document_rows(dump_rows)
-        self.assertEqual(audit["total_rows"], 130)
+        # Audit synthetic bilingual rows + verify 2-round Git snapshot idempotency offline
+        sample_rows = [
+            {
+                "Id": 25,
+                "Title": "合同的生成",
+                "TitleEn": "Creation of Contract",
+                "Slug": "creation-of-contract",
+                "Content": "<h2>步骤</h2><p>在门户中创建合同。</p>",
+                "ContentEn": "<h2>Steps</h2><p>Create a contract in the portal.</p>",
+                "TextFormatType": 1,
+                "Author": "21V",
+                "LanguageMode": 2,
+                "CreatedTime": datetime(2025, 5, 28, 9, 10, 12),
+                "UpdatedTime": datetime(2025, 6, 1, 10, 0, 0),
+                "Status": 1,
+                "BusinessCategory": 0,
+            },
+            {
+                "Id": 47,
+                "Title": "设置RI的续订",
+                "TitleEn": "Set Up RI Renewal",
+                "Slug": "set-up-ri-renewal",
+                "Content": "通过门户开启预留实例自动续订。",
+                "ContentEn": "Enable reserved instance auto-renewal in the portal.",
+                "TextFormatType": 1,
+                "Author": "21V",
+                "LanguageMode": 2,
+                "CreatedTime": datetime(2025, 5, 28, 9, 10, 12),
+                "UpdatedTime": datetime(2025, 6, 2, 11, 30, 0),
+                "Status": 1,
+                "BusinessCategory": 1,
+            },
+        ]
+        audit = audit_document_rows(sample_rows)
+        self.assertEqual(audit["total_rows"], 2)
         self.assertEqual(audit["transform_errors_count"], 0)
-        self.assertEqual(audit["status_distribution"], {"1": 130})
+        self.assertEqual(audit["status_distribution"], {"1": 2})
         self.assertEqual(audit["unexpected_status_values"], [])
+
+        idem = verify_idempotent_git_snapshot(sample_rows)
+        self.assertTrue(idem["passed"])
+        self.assertTrue(idem["round1_committed"])
+        self.assertFalse(idem["round2_committed"])
+
+        # Legacy sql-dump mode is removed and must be rejected explicitly
+        legacy_settings = Settings.from_env({"APP_ENV": "development", "SYNC_SOURCE_MODE": "sql-dump"})
+        with self.assertRaises(ValueError):
+            build_source(legacy_settings)
 
     def test_official_mssql_python_driver_is_available(self) -> None:
         self.assertEqual(resolve_driver_name("auto"), "mssql-python")

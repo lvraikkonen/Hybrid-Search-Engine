@@ -13,8 +13,8 @@
 
 ## 来源与身份
 
-- 原始 `data/playbook-sampledata.sql` 不改写、不执行。正文和正式关系以它为准；权限语义以已确认业务规则和契约为准。
-- 业务身份主输入是 `fixtures/mock_users.json` v2；有效权限由服务端规范化。旧页面 `data/` 中的同名文件只是兼容副本。
+- 静态离线 `data/` 目录与 `sql-dump` 同步模式已于 2026-12-22 按用户指示移除；当前统一以真实 SQL Server（`dbo.Document`，只读连接）作为唯一同步源。
+- 业务身份测试夹具位于 `fixtures/mock_users.json` 与 `fixtures/expected_access.json`（仅用于离线权限测试与本地演示门户，不得作为线上查询实现）。
 - 每个有效身份恰好一个角色：MSFT=1、Partner=2、21V=3。空角色、混合角色、重复角色全部拒绝，不合并或去重后放行。
 - 本地业务编号 NCE=0、OSPA=1。MSFT/21V 默认双业务，仍受菜单授权限制；Partner 必须显式拥有一种或两种业务权限。
 - 原始业务列表和有效业务列表分别保留，不能直接使用外部系统的反向业务编号。

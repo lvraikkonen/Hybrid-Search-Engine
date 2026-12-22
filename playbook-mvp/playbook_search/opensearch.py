@@ -471,3 +471,48 @@ class OpenSearchClient:
 
     def search(self, target: str, body: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         return self.request("POST", f"/{target}/_search", body, expected=200, timeout=timeout)
+
+    def list_all_doc_ids(
+        self,
+        target: str,
+        *,
+        page_size: int = 1000,
+        timeout: float = 30.0,
+    ) -> set[str]:
+        """Return every `_id` currently indexed in `target` via bounded `_search` scroll."""
+        ids: set[str] = set()
+        resp = self.request(
+            "POST",
+            f"/{target}/_search?scroll=1m",
+            {"size": page_size, "_source": False, "sort": ["_doc"], "query": {"match_all": {}}},
+            expected=200,
+            timeout=timeout,
+        )
+        scroll_id = resp.get("_scroll_id") if isinstance(resp, dict) else None
+        try:
+            while isinstance(resp, dict):
+                hits = (resp.get("hits") or {}).get("hits") or []
+                if not hits:
+                    break
+                for hit in hits:
+                    doc_id = hit.get("_id")
+                    if doc_id is not None:
+                        ids.add(str(doc_id))
+                if len(hits) < page_size or not scroll_id:
+                    break
+                resp = self.request(
+                    "POST",
+                    "/_search/scroll",
+                    {"scroll": "1m", "scroll_id": scroll_id},
+                    expected=200,
+                    timeout=timeout,
+                )
+                if isinstance(resp, dict) and resp.get("_scroll_id"):
+                    scroll_id = resp["_scroll_id"]
+        finally:
+            if scroll_id:
+                try:
+                    self.request("DELETE", "/_search/scroll", {"scroll_id": [scroll_id]}, expected=(200, 404), timeout=5.0)
+                except OpenSearchError:
+                    pass
+        return ids

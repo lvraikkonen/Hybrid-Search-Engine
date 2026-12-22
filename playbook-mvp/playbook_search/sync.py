@@ -1,4 +1,4 @@
-"""Git-Diff incremental sync engine: SQL Server / SQL dump -> Git mirror -> OpenSearch."""
+"""Git-Diff incremental sync engine: SQL Server -> Git mirror -> OpenSearch."""
 
 from __future__ import annotations
 
@@ -48,6 +48,18 @@ class SyncExecutionError(RuntimeError):
         self.failures = failures or []
 
 
+class SyncSafetyBlockedError(SyncExecutionError):
+    """Raised when the pre-sync safety valve blocks an empty snapshot, mass drop, or unapproved deletion.
+
+    Neither the Git mirror nor OpenSearch is mutated when this error is raised.
+    """
+
+    def __init__(self, message: str, *, reason: str, details: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.details = details
+
+
 @dataclass
 class SyncReport:
     status: str  # "ok" | "already_running"
@@ -66,6 +78,7 @@ class SyncReport:
     reconcile_count_match: bool | None
     reconcile_purged_inactive: int
     synced_at: str
+    bootstrap_orphans_cleaned: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +97,7 @@ class SyncReport:
             "reconcile_indexed_count": self.reconcile_indexed_count,
             "reconcile_count_match": self.reconcile_count_match,
             "reconcile_purged_inactive": self.reconcile_purged_inactive,
+            "bootstrap_orphans_cleaned": self.bootstrap_orphans_cleaned,
             "synced_at": self.synced_at,
         }
 
@@ -164,7 +178,7 @@ def _git_env() -> dict[str, str]:
 
 
 def _run_git(mirror_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-c", "core.quotepath=false", "-c", "core.autocrlf=false", *args]
+    cmd = ["git", "-c", "safe.directory=*", "-c", "core.quotepath=false", "-c", "core.autocrlf=false", *args]
     proc = subprocess.run(
         cmd,
         cwd=str(mirror_dir),
@@ -404,24 +418,157 @@ def run_post_sync_reconciliation(
     return indexed_count, count_match, purged
 
 
+def _inspect_existing_mirror(mirror_dir: Path) -> tuple[set[int], set[int]]:
+    """Read existing Git mirror doc IDs and active (`status == 1`) IDs without mutating disk."""
+    docs_dir = mirror_dir / "docs"
+    if not docs_dir.exists():
+        return set(), set()
+    all_ids: set[int] = set()
+    active_ids: set[int] = set()
+    for path in docs_dir.glob("*.json"):
+        if not path.stem.isdigit():
+            continue
+        doc_id = int(path.stem)
+        all_ids.add(doc_id)
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("status") == 1:
+                active_ids.add(doc_id)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return all_ids, active_ids
+
+
+def evaluate_sync_safety_valve(
+    raw_rows: list[dict[str, Any]],
+    *,
+    settings: Settings,
+    state: dict[str, Any],
+    live_index_count: int,
+    approve_deletes: bool = False,
+    approve_mass_delete: bool = False,
+) -> None:
+    """Block empty snapshots, abnormal mass active-doc drops, or unapproved physical deletions.
+
+    Runs BEFORE `write_snapshot_to_mirror` and OpenSearch writes so a blocked run leaves
+    the Git mirror, cursor, and live OpenSearch index completely untouched.
+    """
+    incoming_all_ids: set[int] = set()
+    incoming_active_ids: set[int] = set()
+    for row in raw_rows:
+        norm = normalize_source_row(row)
+        doc_id = norm["id"]
+        if doc_id in incoming_all_ids:
+            raise ValueError(f"Duplicate Document.Id detected during safety precheck: {doc_id}")
+        incoming_all_ids.add(doc_id)
+        if norm["status"] == 1:
+            incoming_active_ids.add(doc_id)
+
+    existing_all_ids, existing_active_ids = _inspect_existing_mirror(settings.doc_mirror_dir)
+    state_expected = state.get("expected_doc_count")
+    state_expected_int = state_expected if type(state_expected) is int and state_expected >= 0 else 0
+    previous_active_docs = max(len(existing_active_ids), state_expected_int, max(0, live_index_count))
+
+    physical_delete_ids = sorted(existing_all_ids - incoming_all_ids)
+    deactivated_ids = sorted((existing_active_ids & incoming_all_ids) - incoming_active_ids)
+    active_drop_count = max(0, previous_active_docs - len(incoming_active_ids))
+    active_drop_ratio = round(active_drop_count / previous_active_docs, 4) if previous_active_docs > 0 else 0.0
+
+    base_details = {
+        "previous_active_docs": previous_active_docs,
+        "incoming_total_docs": len(incoming_all_ids),
+        "incoming_active_docs": len(incoming_active_ids),
+        "active_drop_count": active_drop_count,
+        "active_drop_ratio": active_drop_ratio,
+        "max_drop_ratio": settings.sync_max_drop_ratio,
+        "min_drop_count": settings.sync_min_drop_count,
+        "physical_delete_count": len(physical_delete_ids),
+        "physical_delete_ids_sample": physical_delete_ids[:20],
+        "deactivated_count": len(deactivated_ids),
+        "deactivated_ids_sample": deactivated_ids[:20],
+    }
+
+    # 1. Empty snapshot guard: never auto-wipe a populated index/mirror to 0 active docs.
+    if previous_active_docs > 0 and len(incoming_active_ids) == 0 and not approve_mass_delete:
+        flags = ["--approve-mass-delete"]
+        if physical_delete_ids and not (approve_deletes or settings.sync_allow_physical_deletes):
+            flags.append("--approve-deletes")
+        hint = " ".join(flags)
+        raise SyncSafetyBlockedError(
+            f"Safety valve blocked empty snapshot (previous active={previous_active_docs}, incoming active=0). "
+            f"Verify source database; if intentional, re-run with `{hint}`.",
+            reason="empty_snapshot",
+            details={**base_details, "approval_hint": hint},
+        )
+
+    # 2. Abnormal mass active-doc drop guard (e.g. >20% drop with >=3 docs deactivated/deleted).
+    if (
+        previous_active_docs > 0
+        and active_drop_count >= settings.sync_min_drop_count
+        and active_drop_ratio > settings.sync_max_drop_ratio
+        and not approve_mass_delete
+    ):
+        flags = ["--approve-mass-delete"]
+        if physical_delete_ids and not (approve_deletes or settings.sync_allow_physical_deletes):
+            flags.append("--approve-deletes")
+        hint = " ".join(flags)
+        raise SyncSafetyBlockedError(
+            f"Safety valve blocked abnormal active-doc drop: {previous_active_docs} -> {len(incoming_active_ids)} "
+            f"(-{active_drop_count}, {active_drop_ratio * 100:.1f}% > {settings.sync_max_drop_ratio * 100:.1f}%). "
+            f"Review source diff; if intentional, re-run with `{hint}`.",
+            reason="mass_active_drop",
+            details={**base_details, "approval_hint": hint},
+        )
+
+    # 3. Physical deletion approval guard (AGENTS.md: physical deletions require explicit approval).
+    if physical_delete_ids and not (approve_deletes or settings.sync_allow_physical_deletes):
+        hint = "--approve-deletes"
+        raise SyncSafetyBlockedError(
+            f"Safety valve blocked {len(physical_delete_ids)} unapproved physical deletion(s): "
+            f"{physical_delete_ids[:10]}. Review diff; if intentional, re-run with `{hint}`.",
+            reason="physical_delete_requires_approval",
+            details={**base_details, "approval_hint": hint},
+        )
+
+
 def run_sync(
     settings: Settings,
     source: DocumentSource,
     os_client: OpenSearchClient,
     *,
     full_reconcile: bool = False,
+    approve_deletes: bool = False,
+    approve_mass_delete: bool = False,
 ) -> SyncReport:
     """Execute one full lock-protected sync cycle (§5.3–§5.6)."""
     with acquire_sync_lock(settings.sync_lock_path):
         raw_rows = source.fetch_documents()
+        state = load_sync_state(settings.sync_state_path)
+        prev_commit = state.get("last_synced_commit")
+
+        # Inspect live read alias count (if already initialized) before any disk/index mutation.
+        live_index_count = 0
+        try:
+            if os_client.get_alias_targets(settings.read_alias):
+                live_index_count = os_client.count(settings.read_alias)
+        except Exception:  # noqa: BLE001
+            live_index_count = 0
+
+        evaluate_sync_safety_valve(
+            raw_rows,
+            settings=settings,
+            state=state,
+            live_index_count=live_index_count,
+            approve_deletes=approve_deletes,
+            approve_mass_delete=approve_mass_delete,
+        )
+
         head_commit, git_committed, total_docs, active_docs = write_snapshot_to_mirror(
             settings.doc_mirror_dir,
             raw_rows,
             tz_name=settings.sync_timezone,
         )
 
-        state = load_sync_state(settings.sync_state_path)
-        prev_commit = state.get("last_synced_commit")
         now_str = _now_iso(settings.sync_timezone)
 
         if head_commit is None:
@@ -551,9 +698,24 @@ def run_sync(
             or (current_index_count == 0 and active_docs > 0)
         )
 
+        bootstrap_orphans_cleaned = 0
         if need_bootstrap:
             mode = "bootstrap"
             actions = _collect_all_doc_actions(settings.doc_mirror_dir, synced_commit=head_commit, include_deletes=True)
+            if current_index_count > 0:
+                indexed_ids = os_client.list_all_doc_ids(settings.read_alias)
+                expected_active_ids = {act.doc_id for act in actions if act.op == "index"}
+                already_deleting_ids = {act.doc_id for act in actions if act.op == "delete"}
+                orphan_ids = sorted(indexed_ids - expected_active_ids - already_deleting_ids)
+                if orphan_ids:
+                    logger.warning(
+                        "Bootstrap found %d orphan document(s) in %s absent from mirror; scheduling delete: %s",
+                        len(orphan_ids),
+                        settings.read_alias,
+                        orphan_ids[:20],
+                    )
+                    actions.extend(BulkAction("delete", doc_id) for doc_id in orphan_ids)
+                    bootstrap_orphans_cleaned = len(orphan_ids)
         elif prev_commit != head_commit:
             mode = "incremental"
             actions = _collect_diff_actions(settings.doc_mirror_dir, prev_commit, head_commit)
@@ -603,5 +765,6 @@ def run_sync(
             reconcile_indexed_count=indexed_count,
             reconcile_count_match=count_match,
             reconcile_purged_inactive=purged,
+            bootstrap_orphans_cleaned=bootstrap_orphans_cleaned,
             synced_at=now_str,
         )

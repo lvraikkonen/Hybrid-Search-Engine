@@ -16,12 +16,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from playbook_search.config import Settings
-from playbook_search.opensearch import BulkAction, inspect_bulk_response
-from playbook_search.sources import InMemorySource, SqlDumpSource
+from playbook_search.opensearch import BulkAction, OpenSearchClient, inspect_bulk_response
+from playbook_search.sources import InMemorySource
 from playbook_search import sync as sync_mod
 from playbook_search.sync import (
     SyncAlreadyRunningError,
     SyncExecutionError,
+    SyncSafetyBlockedError,
     acquire_sync_lock,
     load_sync_state,
     run_sync,
@@ -190,6 +191,10 @@ class FakeOpenSearchClient:
         ]
         return {"timed_out": False, "_shards": {"failed": 0}, "hits": {"total": {"value": len(hits)}, "hits": hits}}
 
+    def list_all_doc_ids(self, target: str, *, page_size: int = 1000, timeout: float = 30.0) -> set[str]:
+        backing = self._resolve_index(target)
+        return set(self.indices[backing].keys())
+
 
 class SyncEngineTests(unittest.TestCase):
     def _make_settings(self, tmpdir: Path) -> Settings:
@@ -263,8 +268,18 @@ class SyncEngineTests(unittest.TestCase):
                 _make_row(102, status=1, title="重新启用文档"),
                 _make_row(104, status=1, title="新增文档"),
             ]
+            # Without explicit approval, physical deletion of 103 MUST be blocked before mutating mirror or index!
             os_client.bulk_calls.clear()
-            r3 = run_sync(settings, InMemorySource(rows_v2), os_client)
+            with self.assertRaises(SyncSafetyBlockedError) as blocked:
+                run_sync(settings, InMemorySource(rows_v2), os_client)
+            self.assertEqual(blocked.exception.reason, "physical_delete_requires_approval")
+            self.assertEqual(blocked.exception.details["physical_delete_ids_sample"], [103])
+            self.assertEqual(os_client.bulk_calls, [])
+            self.assertTrue((settings.doc_mirror_dir / "docs/103.json").exists())
+            self.assertIn("103", os_client.indices["playbook-docs-v1"])
+
+            # With explicit approval, physical deletion + incremental updates proceed cleanly.
+            r3 = run_sync(settings, InMemorySource(rows_v2), os_client, approve_deletes=True)
             self.assertEqual(r3.mode, "incremental")
             self.assertTrue(r3.git_committed)
             self.assertEqual(r3.indexed, 2)  # 102 + 104
@@ -399,11 +414,114 @@ class SyncEngineTests(unittest.TestCase):
             )
             _run_scheduled_cycle(bad_settings)
 
-    def test_sql_dump_source_and_html_table_cleaning(self) -> None:
-        docs = SqlDumpSource(ROOT / "data/playbook-sampledata.sql").fetch_documents()
-        self.assertEqual(len(docs), 130)
-        self.assertEqual(len({d["Id"] for d in docs}), 130)
+    def test_safety_valve_blocks_empty_snapshot_and_protects_full_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pb-safety-empty-") as tmp:
+            settings = self._make_settings(Path(tmp))
+            os_client = FakeOpenSearchClient()
 
+            seed_rows = [_make_row(i, status=1) for i in range(1, 6)]
+            r1 = run_sync(settings, InMemorySource(seed_rows), os_client)
+            commit_v1 = r1.head_commit
+
+            # Empty snapshot must block BOTH incremental and full_reconcile without mutating mirror or index.
+            for full_reconcile in (False, True):
+                os_client.bulk_calls.clear()
+                with self.assertRaises(SyncSafetyBlockedError) as ctx:
+                    run_sync(settings, InMemorySource([]), os_client, full_reconcile=full_reconcile)
+                self.assertEqual(ctx.exception.reason, "empty_snapshot")
+                self.assertEqual(ctx.exception.details["previous_active_docs"], 5)
+                self.assertEqual(ctx.exception.details["incoming_active_docs"], 0)
+                self.assertEqual(os_client.bulk_calls, [])
+                self.assertEqual(len(os_client.indices["playbook-docs-v1"]), 5)
+                self.assertEqual(load_sync_state(settings.sync_state_path)["last_synced_commit"], commit_v1)
+
+            # Empty snapshot with ONLY approve_mass_delete still requires approve_deletes when rows disappeared
+            with self.assertRaises(SyncSafetyBlockedError) as ctx2:
+                run_sync(settings, InMemorySource([]), os_client, approve_mass_delete=True)
+            self.assertEqual(ctx2.exception.reason, "physical_delete_requires_approval")
+
+            # Passing BOTH explicit flags allows intentional wipe
+            r_wipe = run_sync(
+                settings,
+                InMemorySource([]),
+                os_client,
+                approve_mass_delete=True,
+                approve_deletes=True,
+            )
+            self.assertEqual(r_wipe.deleted, 5)
+            self.assertEqual(len(os_client.indices["playbook-docs-v1"]), 0)
+
+    def test_safety_valve_blocks_mass_active_drop_and_fresh_mirror_wipe(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pb-safety-drop-") as tmp:
+            settings = self._make_settings(Path(tmp))
+            os_client = FakeOpenSearchClient()
+
+            # Seed 10 active docs
+            seed_rows = [_make_row(i, status=1) for i in range(1, 11)]
+            run_sync(settings, InMemorySource(seed_rows), os_client)
+
+            # Disable 4 of 10 via Status=0 (40% drop > 20%, drop_count=4 >= 3, zero physical deletes)
+            degraded_rows = [_make_row(i, status=(0 if i <= 4 else 1)) for i in range(1, 11)]
+            with self.assertRaises(SyncSafetyBlockedError) as ctx:
+                run_sync(settings, InMemorySource(degraded_rows), os_client)
+            self.assertEqual(ctx.exception.reason, "mass_active_drop")
+            self.assertEqual(ctx.exception.details["active_drop_count"], 4)
+            self.assertAlmostEqual(ctx.exception.details["active_drop_ratio"], 0.4)
+            self.assertEqual(len(os_client.indices["playbook-docs-v1"]), 10)
+
+            # Explicit mass-delete approval allows Status=0 mass disable without needing approve_deletes
+            r_ok = run_sync(settings, InMemorySource(degraded_rows), os_client, approve_mass_delete=True)
+            self.assertEqual(r_ok.deleted, 4)
+            self.assertEqual(len(os_client.indices["playbook-docs-v1"]), 6)
+            self.assertTrue(r_ok.reconcile_count_match)
+
+            # Even if mirror dir is brand new/empty, live OpenSearch index count (6) still blocks empty source!
+            fresh_settings = self._make_settings(Path(tmp) / "fresh")
+            with self.assertRaises(SyncSafetyBlockedError) as ctx_fresh:
+                run_sync(fresh_settings, InMemorySource([]), os_client)
+            self.assertEqual(ctx_fresh.exception.reason, "empty_snapshot")
+            self.assertEqual(ctx_fresh.exception.details["previous_active_docs"], 6)
+
+    def test_bootstrap_cleans_orphan_documents_from_index(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pb-bootstrap-orphan-") as tmp:
+            settings = self._make_settings(Path(tmp))
+            os_client = FakeOpenSearchClient()
+
+            # Initial sync with docs 101 and 102
+            run_sync(settings, InMemorySource([_make_row(101), _make_row(102)]), os_client)
+            # Inject an orphan doc 888 directly into OpenSearch and remove .sync_state.json to force bootstrap
+            os_client.indices["playbook-docs-v1"]["888"] = {"document_id": 888, "status": 1}
+            settings.sync_state_path.unlink()
+
+            r_boot = run_sync(settings, InMemorySource([_make_row(101), _make_row(102)]), os_client)
+            self.assertEqual(r_boot.mode, "bootstrap")
+            self.assertEqual(r_boot.bootstrap_orphans_cleaned, 1)
+            self.assertEqual(r_boot.deleted, 1)
+            self.assertNotIn("888", os_client.indices["playbook-docs-v1"])
+            self.assertEqual(set(os_client.indices["playbook-docs-v1"].keys()), {"101", "102"})
+            self.assertTrue(r_boot.reconcile_count_match)
+
+    def test_opensearch_client_list_all_doc_ids_scroll_pagination_and_cleanup(self) -> None:
+        client = OpenSearchClient("http://127.0.0.1:29200")
+        calls: list[tuple[str, str]] = []
+        responses = [
+            {"_scroll_id": "s1", "hits": {"hits": [{"_id": "1"}, {"_id": "2"}]}},
+            {"_scroll_id": "s2", "hits": {"hits": [{"_id": "3"}]}},
+            {"succeeded": True},
+        ]
+
+        def fake_request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+            calls.append((method, path))
+            return responses.pop(0)
+
+        with mock.patch.object(client, "request", side_effect=fake_request):
+            ids = client.list_all_doc_ids("playbook-docs-read", page_size=2)
+        self.assertEqual(ids, {"1", "2", "3"})
+        self.assertEqual(calls[0], ("POST", "/playbook-docs-read/_search?scroll=1m"))
+        self.assertEqual(calls[1], ("POST", "/_search/scroll"))
+        self.assertEqual(calls[2], ("DELETE", "/_search/scroll"))
+
+    def test_html_table_cleaning_and_xss_sanitization(self) -> None:
         sample_html = (
             "<h2>操作步骤</h2>\n"
             "<script>alert('xss')</script>\n"

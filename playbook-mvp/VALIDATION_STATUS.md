@@ -4,7 +4,7 @@
 >
 > **旧实现已退役**：本文件下方 S0–S6 各阶段记录及 `reports/S0_*`–`S6_*` 仅作为历史证据保留，对应的旧实现（`api.py`、`mock_auth.py`、逐用户 ES 身份/DLS、旧测试与旧入口）已在迁移提交中移除，不再作为当前实现或新阶段验收依据。S3/S4 中与 DLS、逐用户 ES 身份相关的验收项已按方案 §9 被取代，而不是未通过项。
 >
-> **OpenSearch 迁移当前状态（2026-12-19 阶段更新）**：已完成 **P0-1**（Search Web API 升级至 FastAPI + Uvicorn + OpenAPI 3.1 + 上游对接手册）、**P0-2**（SQL Server `server+user+pwd` 驱动层 + 只读探查 CLI）与 **P1-1**（OpenSearch 3.10.1 金标集实测评测与管理层报告），全量 **35 项单元测试通过**。实测 OpenSearch 3.10.1 在 5 类权限身份下 Hit@5 全部 ≥ 92.3%（≥ 90% 目标达标）、越权泄露 = 0、API P95 = 41.8 ms。因当前处于公司内网外，真实 SQL Server 连通与 Linux Docker 镜像构建仍列为未验证项；同步删除安全阀（遗留 P0）作为下一阶段最高优先项。
+> **OpenSearch 迁移当前状态（2026-12-22 阶段更新）**：已完成 **P0-1**（FastAPI + Uvicorn + OpenAPI 3.1 + 上游对接手册）、**P0-2 实测闭环**（真实 UAT Azure China SQL Server `dbo.Document` 只读探查 + 清空索引/镜像后从 UAT 纯净 `bootstrap` 初始化 130 篇 + `noop` 幂等验证）、**遗留 P0 安全阀与 Bootstrap 孤儿文档清理**、**移除静态 `data/` 目录与 `sql-dump` 模式**、**Azure Ubuntu VM 部署手册与 `.env.uat.example` 模板**，以及 **P1-1**（OpenSearch 3.10.1 金标集评测，5 类身份 Hit@5 ≥ 92.3%、0 越权、API P95 41.8 ms）。全量 **40 项单元测试通过**。剩余生产上线前未验证项：生产只读账号（`db_datareader` / 单表 `SELECT`）、生产 TLS/Security overlay 实测与在 UAT 同步数据上复跑评测。
 
 ## OpenSearch 3.10.1 迁移（当前实现）
 
@@ -15,6 +15,30 @@
 - 新增 `tools/os_local.py`、`tools/local_portal.py`、`tools/portal_ui/`（本地开发演示门户，未纳入生产镜像）。
 - 新增 `tests/test_opensearch_api.py`、`tests/test_opensearch_sync.py`、`tests/test_local_portal.py`、`tests/test_mssql_source.py`、`tests/test_evaluate_opensearch.py`。
 - 新增 `tools/evaluate_opensearch.py` 及实测报告 `reports/OPENSEARCH_V1_EVALUATION.json`、`reports/OPENSEARCH_V1_EVALUATION_REPORT.md`。
+
+### 阶段记录：UAT Azure SQL 实测闭环 + 同步删除安全阀与 Bootstrap 孤儿清理（2026-12-22）
+
+- **真实 UAT SQL Server 只读探查（`uv run python -B -m playbook_search.mssql_probe --check-idempotent`）**：
+  - 目标：`learn-test.database.chinacloudapi.cn:1433` / `learn-testdb`（`Microsoft SQL Azure (RTM) - 12.0.2000.8`），驱动 `mssql-python`（内置 ODBC 18），`Encrypt=yes` + `TrustServerCertificate=no` 正式证书校验通过，`ApplicationIntent=ReadOnly`（凭据已脱敏，未入库/未打印）。
+  - Schema 核对：`dbo.Document` 实查 13 列，缺失列 = `0`（列类型与 `playbook_search` 期望一致）。
+  - 全表干跑：`total_rows = 130`，`Status = 1` 占 `130` 篇，`BusinessCategory` 为 `0: 69`、`1: 61`，`LanguageMode = 2` 占 `130` 篇，`TextFormatType` 为 `1: 128`、`2: 2`，`transform_errors_count = 0`，`table_or_clean_warnings_count = 0`，`null_or_empty_fields = {}`，最大清洗后文档 `33,021 Bytes`。
+  - 临时目录两轮 Git 快照幂等校验：`passed = true`（`round1_committed = true`、`round2_committed = false`）。
+- **两轮真实 UAT → 本机 OpenSearch 3.10.1 同步与纯净 Bootstrap 初始化（`uv run python -B -m playbook_search.sync_once`）**：
+  - 增量切换实测：第 1 轮（`mode = incremental`，`986d64a4` → `9061580c`，增量写入 `6` 篇，对账 `130 == 130`）+ 第 2 轮（`mode = noop`，`indexed = 0`，`reconcile_count_match = true`）。
+  - 移除 `data/` 与 `sql-dump` 后纯净初始化实测：删除旧 `playbook-docs-v1` 索引与 `.local/doc-mirror` 后重新执行 `sync_once`（默认 `SYNC_SOURCE_MODE=mssql`），自动重建索引及读写别名并完成 `mode = bootstrap`（`head_commit = a2c78e88`，`previous_commit = null`，`indexed = 130`，`batches = 1`，`reconcile_indexed_count = 130`，`reconcile_count_match = true`）；拉起本地 FastAPI 后 `/healthz` 返回 `status = ok`、`opensearch = green`、`/docs` 返回 `200`。
+- **移除离线 `data/` 与 `sql-dump` 模式 + Azure Ubuntu VM 部署就绪**：
+  - 移除 `playbook-mvp/data/` 全部 5 个静态文件及 `playbook_search/sql_parser.py`，清理 `config.py`/`sources.py`/`sync_once.py`/`mssql_probe.py`/`tools/local_portal.py`/`compose.yaml`/`infra/api/Dockerfile` 中对 `sql-dump` 与样本 SQL 的依赖，默认 `SYNC_SOURCE_MODE=mssql` 且显式拒绝旧 `sql-dump` 值。
+  - 修复 Linux Docker 绑定挂载 Git 仓库潜在权限问题（`sync.py` 与 `infra/api/Dockerfile` 增加 `safe.directory=*`），新增 [.env.uat.example](.env.uat.example)、[docs/AZURE_UBUNTU_DEPLOYMENT.md](docs/AZURE_UBUNTU_DEPLOYMENT.md) 并将 `.env.uat` 加入 `.gitignore`。
+  - **Linux Docker 镜像构建与容器内原生 ODBC 实测通过**：针对国内/Azure 中国区网络优化 [infra/api/Dockerfile](infra/api/Dockerfile)（支持可选 `APT_MIRROR` HTTPS 镜像、`Acquire::http::Pipeline-Depth=0` 防代理断流、`UV_DEFAULT_INDEX` 走 `uv export --frozen` + `uv pip install --no-config --require-hashes` 严格哈希校验）；完成镜像构建并在容器内实测 `ldd` 检查零缺失 `.so`（`ALL_SO_DEPS_RESOLVED`）、`mssql-python 1.20.0` 原生 ODBC 18 驱动加载成功进入 TCP 建连阶段、FastAPI OpenAPI 路由正常、容器内不含 `/app/data` 或 `/app/tools`、`git safe.directory == *`。
+- **遗留 P0 落地：同步删除安全阀与 Bootstrap 孤儿文档清理**：
+  - 在 [playbook_search/sync.py](playbook_search/sync.py) 新增前置安全阀 `evaluate_sync_safety_valve()`（在修改 Git 镜像仓与 OpenSearch **之前**执行，拦截后零盘面/零索引变更，抛出 `SyncSafetyBlockedError`，CLI 退出码 `2`）：
+    1. **空快照保护**：当已有活跃基线（取 Git 镜像、`.sync_state.json` 与线上索引计数的最大值）`> 0` 而源端返回 `0` 篇活跃文档时强制拦截，需 `--approve-mass-delete`（若同时存在物理删除还需 `--approve-deletes`）；
+    2. **异常大规模下架保护**：活跃文档骤降同时满足 `drop_count >= SYNC_MIN_DROP_COUNT`（默认 `3`）且 `drop_ratio > SYNC_MAX_DROP_RATIO`（默认 `0.20`）时强制拦截，需 `--approve-mass-delete`；
+    3. **物理删除显式批准**：存在相对于 Git 镜像被物理删除的文档时默认拦截，需显式 `--approve-deletes`（或 `SYNC_ALLOW_PHYSICAL_DELETES=true`）；定时守护进程 [sync_daemon.py](playbook_search/sync_daemon.py) 永不自动批准删除，命中安全阀仅记录 `ERROR` 告警并保持索引不动；
+    4. 覆盖 `incremental`、`bootstrap` 与 `--full-reconcile` 全路径。
+  - 在 [playbook_search/opensearch.py](playbook_search/opensearch.py) 新增 `list_all_doc_ids()`（基于 `_search?scroll=1m` 分页遍历并在 `finally` 清理 scroll），[playbook_search/sync.py](playbook_search/sync.py) 在 `mode == "bootstrap"` 且线上索引非空时自动识别并删除已不在镜像仓中的孤儿文档，计数记录于 `SyncReport.bootstrap_orphans_cleaned`。
+  - 兼容修复：`c04498c` 修复 `mssql-python 1.20` 拒绝连接串内 `Connection Timeout` 关键字；`c164038` 补齐 Windows 兼容（`msvcrt.locking`、LF 快照与 `core.autocrlf=false`、无 `tzdata` 时区兜底、UTF-8 CLI 输出）。
+- **验证测试**：新增 5 项测试（Windows 锁回退、空快照拦截与 `--full-reconcile` 保护、大规模下架拦截与空镜像防护、Bootstrap 孤儿清理、Scroll 分页与清理），全量单测 **`40/40` 通过**。
 
 ### 阶段记录：P1-1 OpenSearch 3.10.1 金标集评测与参数/同义词核验（2026-12-19）
 
@@ -44,8 +68,10 @@
 
 ### 审核发现与待办（下一阶段入口）
 
-- **P0（下一阶段最高优先级）**：同步删除安全阀缺失——`run_sync` 需补齐源端空快照/大规模骤降比例拦截与显式批准机制（对齐 `AGENTS.md`）；内网环境接通真实开发/生产 SQL Server 并留存两轮脱敏同步证据。
-- **P1**：Bootstrap 孤儿文档清理；生产 TLS/Security overlay 实测与 Docker 镜像构建验收；真实 SQL Server 接入后复跑 `evaluate_opensearch.py` 并按业务偏好确认 `SEARCH_MIN_SHOULD_MATCH`（`2<50%` vs `1`）。
+- **P0（生产上线前准入项）**：
+  - 向同事申请生产环境专用只读 SQL 账号（仅授 `db_datareader` 或 `dbo.Document` 单表 `SELECT`，不沿用 UAT 管理员账号）并完成生产只读连通验证；
+  - 在目标 Azure Ubuntu VM 上实测生产 TLS/Security overlay（`compose.prod.yaml` + 自签 CA）以及 UAT/生产环境端到端容器编排启动。
+- **P1**：基于 UAT 同步后的最新索引复跑 `tools/evaluate_opensearch.py`，并与业务方最终敲定 `SEARCH_MIN_SHOULD_MATCH`（`2<50%` vs `1`）；补齐含 `;`/`}`/首尾空格密码的真实 `{}` 转义登录与 `MSSQL_DRIVER=pyodbc` 兜底路径测试（如生产需使用）。
 - **P2**：`both` 语言模式高亮片段改按命中质量/score 而非 `<mark>` 计数选择；本地演示门户仅限回环与权限 oracle 使用边界复核。
 - 旧 S0–S6 实现及其历史记录不因本轮迁移重写；新的验证结果应在本节追加，而不是修改旧阶段结论。
 

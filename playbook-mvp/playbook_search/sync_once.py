@@ -17,7 +17,7 @@ import sys
 from .config import Settings
 from .opensearch import OpenSearchClient
 from .sources import build_source
-from .sync import SyncAlreadyRunningError, SyncExecutionError, run_sync
+from .sync import SyncAlreadyRunningError, SyncExecutionError, SyncSafetyBlockedError, run_sync
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,9 +37,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Rebuild a fresh index from Git HEAD and atomically swap read/write aliases (§5.6).",
     )
-    parser.add_argument("--source", choices=("sql-dump", "mssql"), default=None, help="Override SYNC_SOURCE_MODE.")
-    parser.add_argument("--sql-dump", type=Path, default=None, help="Override LOCAL_SQL_DUMP_PATH.")
+    parser.add_argument("--source", choices=("mssql",), default=None, help="Override SYNC_SOURCE_MODE (mssql).")
     parser.add_argument("--mirror-dir", type=Path, default=None, help="Override DOC_MIRROR_DIR.")
+    parser.add_argument(
+        "--approve-deletes",
+        action="store_true",
+        help="Explicitly approve physical document deletions detected against the Git mirror.",
+    )
+    parser.add_argument(
+        "--approve-mass-delete",
+        action="store_true",
+        help="Explicitly approve an empty snapshot or active-doc drop exceeding SYNC_MAX_DROP_RATIO.",
+    )
     args = parser.parse_args(argv)
 
     settings = Settings.from_env()
@@ -52,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
             sync_lock_path=mirror / ".sync.lock",
         )
 
-    source = build_source(settings, source_mode=args.source, sql_dump_path=args.sql_dump)
+    source = build_source(settings, source_mode=args.source)
     os_client = OpenSearchClient(
         settings.opensearch_url,
         user=settings.opensearch_user,
@@ -62,10 +71,32 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        report = run_sync(settings, source, os_client, full_reconcile=args.full_reconcile)
+        report = run_sync(
+            settings,
+            source,
+            os_client,
+            full_reconcile=args.full_reconcile,
+            approve_deletes=args.approve_deletes,
+            approve_mass_delete=args.approve_mass_delete,
+        )
     except SyncAlreadyRunningError as exc:
         print(json.dumps({"status": "already_running", "message": str(exc)}, ensure_ascii=False))
         return 0
+    except SyncSafetyBlockedError as exc:
+        print(
+            json.dumps(
+                {
+                    "status": "blocked_by_safety_valve",
+                    "reason": exc.reason,
+                    "message": str(exc),
+                    "details": exc.details,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
     except SyncExecutionError as exc:
         print(
             json.dumps(

@@ -38,6 +38,9 @@ services:
     build:
       context: .
       dockerfile: ./infra/api/Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        UV_DEFAULT_INDEX: ${UV_DEFAULT_INDEX:-}
     container_name: playbook-search-api
     depends_on:
       opensearch:
@@ -82,6 +85,9 @@ services:
     build:
       context: .
       dockerfile: ./infra/api/Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        UV_DEFAULT_INDEX: ${UV_DEFAULT_INDEX:-}
     container_name: playbook-sync-worker
     depends_on:
       opensearch:
@@ -90,6 +96,9 @@ services:
     environment:
       - SYNC_CRON_SCHEDULE=${SYNC_CRON_SCHEDULE:-0 2 * * *}
       - SYNC_TIMEZONE=${SYNC_TIMEZONE:-Asia/Shanghai}
+      - SYNC_MAX_DROP_RATIO=${SYNC_MAX_DROP_RATIO:-0.20}
+      - SYNC_MIN_DROP_COUNT=${SYNC_MIN_DROP_COUNT:-3}
+      - SYNC_ALLOW_PHYSICAL_DELETES=${SYNC_ALLOW_PHYSICAL_DELETES:-false}
       - SYNC_SOURCE_MODE=${SYNC_SOURCE_MODE:-mssql}
       - MSSQL_CONN_STR=${MSSQL_CONN_STR:-}
       - MSSQL_DRIVER=${MSSQL_DRIVER:-auto}
@@ -102,7 +111,6 @@ services:
       - MSSQL_TRUST_SERVER_CERTIFICATE=${MSSQL_TRUST_SERVER_CERTIFICATE:-}
       - MSSQL_TIMEOUT_SECONDS=${MSSQL_TIMEOUT_SECONDS:-}
       - MSSQL_READONLY=${MSSQL_READONLY:-true}
-      - LOCAL_SQL_DUMP_PATH=/app/data/playbook-sampledata.sql
       - DOC_MIRROR_DIR=/data/doc-mirror
       - SYNC_LOCK_PATH=/data/doc-mirror/.sync.lock
       - OPENSEARCH_URL=${OPENSEARCH_URL:-http://opensearch:9200}

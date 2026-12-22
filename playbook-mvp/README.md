@@ -2,7 +2,7 @@
 
 Playbook 知识库内网检索服务：基于 **OpenSearch `3.10.1` + `analysis-smartcn`**，采用**门户后端内网 S2S 调用（`allowDocumentIds[]` + `Status == 1` 双重过滤）**与**夜间 SQL Server → Git Snapshot Diff → OpenSearch 增量同步**架构。
 
-完整架构设计与接口契约见 [OPENSEARCH_3_10_MVP_PROPOSAL.md](docs/OPENSEARCH_3_10_MVP_PROPOSAL.md)；面向门户后端开发的精简接口手册见 [SEARCH_API_INTEGRATION_GUIDE.md](docs/SEARCH_API_INTEGRATION_GUIDE.md)。
+完整架构设计与接口契约见 [OPENSEARCH_3_10_MVP_PROPOSAL.md](docs/OPENSEARCH_3_10_MVP_PROPOSAL.md)；面向门户后端开发的精简接口手册见 [SEARCH_API_INTEGRATION_GUIDE.md](docs/SEARCH_API_INTEGRATION_GUIDE.md)；Azure Ubuntu 虚拟机 UAT/生产部署手册见 [AZURE_UBUNTU_DEPLOYMENT.md](docs/AZURE_UBUNTU_DEPLOYMENT.md)。
 
 ## 运行要求
 
@@ -30,14 +30,27 @@ uv run python -B tools/os_local.py check
 
 默认本地开发配置（`.env.dev`）将 OpenSearch 映射至 `127.0.0.1:29200`（容器内网仍为 `http://opensearch:9200`），关闭安全插件便于本机秒级联调。
 
-### 2. 执行 Git-Diff 增量同步（基于本地 130 篇样本库）
+### 2. 配置 SQL Server 并执行 Git-Diff 增量同步
+
+在 `.env.dev` 中填入 SQL Server 只读连接配置（`MSSQL_CONN_STR` 或 `MSSQL_SERVER` / `MSSQL_DATABASE` / `MSSQL_USER` / `MSSQL_PASSWORD`，驱动默认使用微软官方 `mssql-python`，内置 ODBC 18 无需系统级安装），先执行只读探查，再同步初始化 OpenSearch：
 
 ```bash
-# 单次增量同步（首次自动 bootstrap 全量灌库，再次执行零写入 noop）
+# 离线校验连接配置（密码自动脱敏）
+uv run python -B -m playbook_search.mssql_probe --config-only
+
+# 实时只读探查：测连接、校验 dbo.Document 13 列 Schema、全表清洗干跑 + 临时目录两轮 Git 幂等性校验
+uv run python -B -m playbook_search.mssql_probe --check-idempotent
+
+# 单次增量同步（首次自动初始化索引并 bootstrap 全量灌库，再次执行零写入 noop）
 uv run python -B -m playbook_search.sync_once
 
-# 蓝绿全量重建索引并原子切换读写别名
+# 蓝绿全量重建索引并原子切换读写别名（修改 mapping/分词器/同义词后使用）
 uv run python -B -m playbook_search.sync_once --full-reconcile
+
+# 同步安全阀（默认拦截空快照、>20% 且 >=3 篇活跃骤降、及未批准物理删除，退出码 2）
+# 人工核对源库差异确认无误后，可按提示显式加批准参数放行：
+uv run python -B -m playbook_search.sync_once --approve-deletes
+uv run python -B -m playbook_search.sync_once --approve-mass-delete
 ```
 
 同步镜像仓与游标状态保存在 `.local/doc-mirror/`（含 `docs/{id}.json`、`.sync_state.json` 与 `.sync.lock`）。
@@ -82,30 +95,22 @@ uv run python -B tools/local_portal.py
 - 右上角支持切换模拟测试身份（`MSFT` / `21V` / `Partner 仅 NCE` / `Partner 仅 OSPA` / `空权限 []` / `自定义 allowDocumentIds`），服务端实时解析权限并调用真实 `POST /api/v1/search`；
 - 右上角 **API 调试面板** 可查看每次请求的真实 Request/Response JSON、复制等效 `curl | jq` 命令，并一键演练缺 `allowDocumentIds`（400）与错 `X-Api-Key`（401）边界拦截。
 
-## SQL Server 源库连通性与干跑自检（内网环境）
+## Azure Ubuntu VM 部署（UAT / 生产）
 
-在 `.env.dev`（或 `.env.prod`）中填入 `MSSQL_CONN_STR` 或结构化 `MSSQL_SERVER` / `MSSQL_DATABASE` / `MSSQL_USER` / `MSSQL_PASSWORD` 后（驱动默认使用微软官方 `mssql-python`，内置 ODBC 18 无需系统级安装），建议先运行只读探查，确认零报错后再切换 `SYNC_SOURCE_MODE=mssql`：
+详细宿主机初始化（`vm.max_map_count`、数据盘权限、Azure NSG / SQL 防火墙）、UAT 环境模板（`.env.uat.example`）、自签 CA TLS 启用步骤及运维命令见 [AZURE_UBUNTU_DEPLOYMENT.md](docs/AZURE_UBUNTU_DEPLOYMENT.md)。
 
-```bash
-# 1. 离线校验连接配置解析结果（密码自动脱敏）
-uv run python -B -m playbook_search.mssql_probe --config-only
-
-# 2. 内网实时只读探查：测连接、校验 dbo.Document 13 列 Schema、全表清洗干跑 + 临时目录两轮 Git 幂等性校验
-uv run python -B -m playbook_search.mssql_probe --check-idempotent
-
-# 3. 切到实时 SQL Server 执行正式同步（也可直接改 .env.dev 中 SYNC_SOURCE_MODE=mssql）
-uv run python -B -m playbook_search.sync_once --source mssql
-```
-
-## 生产环境部署（Azure 内网 Linux VM）
-
-生产环境使用 `compose.yaml` + `compose.prod.yaml` 开启 OpenSearch Security 插件与自签 CA TLS 校验，并将 `SYNC_SOURCE_MODE` 设为 `mssql`：
+快速启动示例：
 
 ```bash
+# UAT（单机闭环 / Swagger 开启）
+cp -n .env.uat.example .env.uat && chmod 600 .env.uat
+docker compose --env-file .env.uat --profile app up -d --build
+
+# 生产（叠加 compose.prod.yaml 开启 OpenSearch Security + 自签 CA TLS）
 docker compose --env-file .env.prod --profile app -f compose.yaml -f compose.prod.yaml up -d --build
 ```
 
-手工触发生产增量同步：
+手工触发同步：
 
 ```bash
 docker exec playbook-sync-worker python -B -m playbook_search.sync_once
@@ -132,8 +137,8 @@ uv run python -B tools/evaluate_opensearch.py
 | `tools/evaluate_opensearch.py` | OpenSearch 3.10.1 金标集评测、MSM 标定与同义词消融报告生成工具 |
 | `tools/local_portal.py`、`tools/portal_ui/` | 仅限本地开发演示的 Playbook 风格搜索测试门户（不打入生产镜像） |
 | `config/synonyms.json` | 经审批的中英文业务同义词规则 |
-| `data/playbook-sampledata.sql` | 本地 130 篇静态只读样本源 |
 | `evaluation/golden_v1.json`、`fixtures/expected_access.json` | 32 题金标集与代表身份 `allowDocumentIds` 测试基准 |
-| `tests/` | Git-Diff 同步与 Search Web API 单元测试 |
+| `tests/` | Git-Diff 同步、SQL Server 适配与 Search Web API 单元测试 |
 | `docs/OPENSEARCH_3_10_MVP_PROPOSAL.md` | 架构方案与内部决策文档 |
 | `docs/SEARCH_API_INTEGRATION_GUIDE.md` | 面向门户后端（C#/.NET）的 Search Web API 联调对接手册 |
+| `docs/AZURE_UBUNTU_DEPLOYMENT.md` | Azure Ubuntu 虚拟机（UAT / 生产）Docker Compose 部署与运维手册 |

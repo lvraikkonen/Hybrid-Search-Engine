@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,13 +77,33 @@ class LocalPortalTests(unittest.TestCase):
             create_portal_server(settings=prod_settings)
 
     def test_local_document_store_and_golden_samples(self) -> None:
-        settings = Settings.from_env(env={"APP_ENV": "development"})
-        store = LocalDocumentStore(settings.doc_mirror_dir, settings.local_sql_dump_path)
-        doc47 = store.get_document(47)
-        self.assertIsNotNone(doc47)
-        assert doc47 is not None
-        self.assertEqual(doc47["id"], 47)
-        self.assertIn("续订", doc47["title"])
+        with tempfile.TemporaryDirectory(prefix="pb-portal-store-") as tmp:
+            mirror_dir = Path(tmp) / "doc-mirror"
+            docs_dir = mirror_dir / "docs"
+            docs_dir.mkdir(parents=True)
+            (docs_dir / "47.json").write_text(
+                json.dumps(
+                    {
+                        "id": 47,
+                        "title": "设置RI的续订",
+                        "title_en": "Set Up RI Renewal",
+                        "slug": "set-up-ri-renewal",
+                        "status": 1,
+                        "business_category": 0,
+                        "content": "续订说明正文",
+                        "content_en": "Renewal instructions",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            store = LocalDocumentStore(mirror_dir)
+            doc47 = store.get_document(47)
+            self.assertIsNotNone(doc47)
+            assert doc47 is not None
+            self.assertEqual(doc47["id"], 47)
+            self.assertIn("续订", doc47["title"])
+            self.assertIsNone(store.get_document(9999))
 
         samples = load_golden_samples()
         self.assertGreaterEqual(len(samples), 30)

@@ -2,7 +2,9 @@
 .local/
 .env
 .env.dev
+.env.uat
 .env.prod
+.env.*.local
 
 # Rebuilt from uv.lock and src/; do not commit generated runtime files.
 .venv/
